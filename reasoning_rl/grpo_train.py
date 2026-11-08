@@ -14,7 +14,7 @@ import json
 import math
 import random
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import torch
 from datasets import Dataset, load_dataset
@@ -23,6 +23,12 @@ from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from reasoning_rl.drgrpo_grader import question_only_reward_fn
+from reasoning_rl.grpo_helpers import (
+    compute_group_normalized_rewards,
+    grpo_microbatch_train_step,
+    masked_mean,
+)
+from reasoning_rl.sft_helpers import get_response_log_probs, tokenize_prompt_and_output
 from reasoning_rl.sft_vllm_utils import init_vllm, load_policy_into_vllm_instance
 
 
@@ -98,151 +104,6 @@ def _load_countdown_splits(
         val_gts.append(gt)
 
     return train_questions, train_gts, val_questions, val_gts
-
-
-def _tokenize_prompt_and_output(
-    prompt_strs: list[str],
-    output_strs: list[str],
-    tokenizer: Any,
-    max_seq_len: int,
-) -> dict[str, torch.Tensor]:
-    prompt_ids_list = [tokenizer.encode(p, add_special_tokens=False) for p in prompt_strs]
-    output_ids_list = [tokenizer.encode(o, add_special_tokens=False) for o in output_strs]
-
-    full_ids_list: list[list[int]] = []
-    for p, o in zip(prompt_ids_list, output_ids_list):
-        full = p + o
-        if len(full) > max_seq_len:
-            full = full[:max_seq_len]
-        if len(full) < 2:
-            # Keep at least two tokens so shift works.
-            full = (full + [tokenizer.eos_token_id, tokenizer.eos_token_id])[:2]
-        full_ids_list.append(full)
-
-    batch_size = len(full_ids_list)
-    prompt_lens = [min(len(p), len(f)) for p, f in zip(prompt_ids_list, full_ids_list)]
-    full_lens = [len(f) for f in full_ids_list]
-    max_len = max(full_lens)
-    seq_len = max_len - 1
-
-    pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id
-    padded_full = torch.full((batch_size, max_len), pad_id, dtype=torch.long)
-    for i in range(batch_size):
-        ids = full_ids_list[i]
-        padded_full[i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
-
-    input_ids = padded_full[:, :-1].clone()
-    labels = padded_full[:, 1:].clone()
-
-    response_mask = torch.zeros((batch_size, seq_len), dtype=torch.bool)
-    for i in range(batch_size):
-        start = max(0, prompt_lens[i] - 1)
-        end = max(0, full_lens[i] - 1)
-        if start < end:
-            response_mask[i, start:end] = True
-
-    return {
-        "input_ids": input_ids,
-        "labels": labels,
-        "response_mask": response_mask,
-    }
-
-
-def _get_response_log_probs_and_entropy(
-    model: torch.nn.Module,
-    input_ids: torch.Tensor,
-    labels: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    logits = model(input_ids=input_ids).logits
-    log_probs_all = torch.log_softmax(logits, dim=-1)
-    log_probs = torch.gather(log_probs_all, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
-    probs = torch.exp(log_probs_all)
-    token_entropy = -(probs * log_probs_all).sum(dim=-1)
-    return log_probs, token_entropy
-
-
-@torch.no_grad()
-def _old_policy_log_probs(
-    model: torch.nn.Module,
-    input_ids: torch.Tensor,
-    labels: torch.Tensor,
-) -> torch.Tensor:
-    was_training = model.training
-    model.eval()
-    logits = model(input_ids=input_ids).logits
-    log_probs_all = torch.log_softmax(logits, dim=-1)
-    out = torch.gather(log_probs_all, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
-    if was_training:
-        model.train()
-    return out
-
-
-def _compute_group_normalized_rewards(
-    rollout_responses: list[str],
-    repeated_ground_truths: list[str],
-    group_size: int,
-    advantage_eps: float,
-    normalize_by_std: bool,
-) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    raw_rewards = []
-    raw_format = []
-    raw_answer = []
-    for resp, gt in zip(rollout_responses, repeated_ground_truths):
-        r = question_only_reward_fn(resp, gt)
-        raw_rewards.append(float(r["reward"]))
-        raw_format.append(float(r["format_reward"]))
-        raw_answer.append(float(r["answer_reward"]))
-
-    raw_rewards_t = torch.tensor(raw_rewards, dtype=torch.float32)
-    grouped = raw_rewards_t.view(-1, group_size)
-    centered = grouped - grouped.mean(dim=1, keepdim=True)
-    if normalize_by_std:
-        std = grouped.std(dim=1, unbiased=True, keepdim=True)
-        adv = centered / (std + float(advantage_eps))
-    else:
-        adv = centered
-
-    metadata = {
-        "reward_mean": float(raw_rewards_t.mean().item()),
-        "reward_std": float(raw_rewards_t.std(unbiased=False).item()),
-        "reward_format_mean": float(torch.tensor(raw_format).mean().item()),
-        "reward_answer_mean": float(torch.tensor(raw_answer).mean().item()),
-    }
-    return adv.reshape(-1), raw_rewards_t, metadata
-
-
-def _masked_mean(tensor: torch.Tensor, mask: torch.Tensor, dim: int | None = None) -> torch.Tensor:
-    mask_f = mask.to(tensor.dtype)
-    masked = tensor * mask_f
-    if dim is None:
-        return masked.sum() / mask_f.sum().clamp_min(1.0)
-    return masked.sum(dim=dim) / mask_f.sum(dim=dim).clamp_min(1.0)
-
-
-def _compute_policy_gradient_loss(
-    policy_log_probs: torch.Tensor,
-    loss_type: Literal["no_baseline", "reinforce_with_baseline", "grpo_clip"],
-    raw_rewards: torch.Tensor,
-    advantages: torch.Tensor,
-    old_log_probs: torch.Tensor | None,
-    cliprange: float,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    if loss_type == "no_baseline":
-        return -(raw_rewards * policy_log_probs), {}
-    if loss_type == "reinforce_with_baseline":
-        return -(advantages * policy_log_probs), {}
-
-    if old_log_probs is None:
-        raise ValueError("old_log_probs required for loss_type='grpo_clip'")
-    ratio = torch.exp(policy_log_probs - old_log_probs)
-    clipped_ratio = torch.clamp(ratio, 1.0 - cliprange, 1.0 + cliprange)
-    lhs = ratio * advantages
-    rhs = clipped_ratio * advantages
-    per_token_loss = -torch.minimum(lhs, rhs)
-    metadata = {
-        "clip_fraction": ((ratio < (1.0 - cliprange)) | (ratio > (1.0 + cliprange))).to(torch.float32),
-    }
-    return per_token_loss, metadata
 
 
 def _build_countdown_prompts(prompt_template: str, questions: list[str]) -> list[str]:
@@ -374,7 +235,7 @@ def train_loop(args: argparse.Namespace) -> None:
         repeated_gts = [g for g in gt_batch for _ in range(args.group_size)]
 
         # --- tokenize for policy scoring ---
-        toks = _tokenize_prompt_and_output(
+        toks = tokenize_prompt_and_output(
             prompt_strs=repeated_prompts,
             output_strs=rollout_responses,
             tokenizer=tokenizer,
@@ -385,7 +246,8 @@ def train_loop(args: argparse.Namespace) -> None:
         response_mask = toks["response_mask"].to(args.device)
 
         # --- rewards/advantages (per response) ---
-        advantages_1d, raw_rewards_1d, reward_meta = _compute_group_normalized_rewards(
+        advantages_1d, raw_rewards_1d, reward_meta = compute_group_normalized_rewards(
+            reward_fn=question_only_reward_fn,
             rollout_responses=rollout_responses,
             repeated_ground_truths=repeated_gts,
             group_size=args.group_size,
@@ -398,8 +260,18 @@ def train_loop(args: argparse.Namespace) -> None:
         # off-policy term if requested
         old_log_probs_all = None
         if args.loss_type == "grpo_clip":
-            with torch.no_grad():
-                old_log_probs_all = _old_policy_log_probs(policy, input_ids, labels)
+            # Score with the pre-update policy, in microbatches to bound memory.
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                old_log_probs_all = torch.cat(
+                    [
+                        get_response_log_probs(
+                            model=policy,
+                            input_ids=input_ids[i : i + micro_train_batch_size],
+                            labels=labels[i : i + micro_train_batch_size],
+                        )["log_probs"]
+                        for i in range(0, input_ids.shape[0], micro_train_batch_size)
+                    ]
+                )
 
         # --- microbatch train step(s) ---
         optimizer.zero_grad(set_to_none=True)
@@ -420,30 +292,31 @@ def train_loop(args: argparse.Namespace) -> None:
             mb_old = old_log_probs_all[s:e] if old_log_probs_all is not None else None
 
             with torch.amp.autocast("cuda", enabled=True, dtype=torch.bfloat16):
-                policy_log_probs, token_entropy = _get_response_log_probs_and_entropy(
+                lp = get_response_log_probs(
                     model=policy,
                     input_ids=mb_input_ids,
                     labels=mb_labels,
-                )
-                per_token_loss, meta = _compute_policy_gradient_loss(
-                    policy_log_probs=policy_log_probs,
-                    loss_type=args.loss_type,
-                    raw_rewards=mb_raw,
-                    advantages=mb_adv,
-                    old_log_probs=mb_old,
-                    cliprange=args.cliprange,
-                )
-                loss = _masked_mean(per_token_loss, mb_mask, dim=None) / float(
-                    args.gradient_accumulation_steps
+                    return_token_entropy=True,
                 )
 
-            loss.backward()
+            loss, meta = grpo_microbatch_train_step(
+                policy_log_probs=lp["log_probs"],
+                response_mask=mb_mask,
+                gradient_accumulation_steps=args.gradient_accumulation_steps,
+                loss_type=args.loss_type,
+                raw_rewards=mb_raw,
+                advantages=mb_adv,
+                old_log_probs=mb_old,
+                cliprange=args.cliprange,
+            )
             train_loss_accum += float(loss.item())
-            entropy_accum += float(_masked_mean(token_entropy.float(), mb_mask, dim=None).item())
+            entropy_accum += float(
+                masked_mean(lp["token_entropy"].detach(), mb_mask, dim=None).item()
+            )
 
-            if "clip_fraction" in meta:
-                cf = _masked_mean(meta["clip_fraction"], mb_mask, dim=None)
-                clip_frac_accum += float(cf.item())
+            if "is_clipped_low" in meta:
+                clipped = (meta["is_clipped_low"] | meta["is_clipped_high"]).float()
+                clip_frac_accum += float(masked_mean(clipped, mb_mask, dim=None).item())
                 clip_frac_count += 1
 
         grad_norm = float(

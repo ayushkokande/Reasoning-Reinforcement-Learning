@@ -8,66 +8,17 @@ from torch import Tensor
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
 
+from reasoning_rl import grpo_helpers, sft_helpers
+
 
 def run_tokenize_prompt_and_output(
     prompt_strs: list[str],
     output_strs: list[str],
     tokenizer: PreTrainedTokenizerBase,
 ) -> dict[str, Tensor]:
-    """Tokenize the prompt and output strings, and construct a mask that is 1
-    for the response tokens and 0 for other tokens (prompt or padding).
-
-    Args:
-        prompt_strs: list[str], the prompt strings.
-        output_strs: list[str], the output strings.
-        tokenizer: PreTrainedTokenizer, the tokenizer to use.
-
-    Returns:
-        dict[str, torch.Tensor]:
-            "input_ids": torch.Tensor of shape (batch_size, max(prompt_and_output_lens) - 1):
-                the tokenized prompt and output strings, with the final token sliced off.
-            "labels": torch.Tensor of shape (batch_size, max(prompt_and_output_lens) - 1):
-                shifted input_ids (i.e., the input_ids without the first token).
-            "response_mask": torch.Tensor of shape (batch_size, max(prompt_and_output_lens) - 1):
-                a mask on the response tokens in `labels`.
-    """
-    batch_size = len(prompt_strs)
-
-    prompt_ids_list = [
-        tokenizer.encode(p, add_special_tokens=False) for p in prompt_strs
-    ]
-    output_ids_list = [
-        tokenizer.encode(o, add_special_tokens=False) for o in output_strs
-    ]
-
-    full_ids_list = [p + o for p, o in zip(prompt_ids_list, output_ids_list)]
-    prompt_lens = [len(p) for p in prompt_ids_list]
-    full_lens = [len(f) for f in full_ids_list]
-    max_len = max(full_lens)
-    seq_len = max_len - 1
-
-    pad_id = tokenizer.eos_token_id
-
-    padded_full = torch.full((batch_size, max_len), pad_id, dtype=torch.long)
-    for i in range(batch_size):
-        ids = full_ids_list[i]
-        padded_full[i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
-
-    input_ids = padded_full[:, :-1].clone()
-    labels = padded_full[:, 1:].clone()
-
-    response_mask = torch.zeros((batch_size, seq_len), dtype=torch.bool)
-    for i in range(batch_size):
-        start = prompt_lens[i] - 1
-        end = full_lens[i] - 1
-        if start < end:
-            response_mask[i, start:end] = True
-
-    return {
-        "input_ids": input_ids,
-        "labels": labels,
-        "response_mask": response_mask,
-    }
+    """Tokenize prompt/output pairs and build a response mask.
+    See reasoning_rl.sft_helpers.tokenize_prompt_and_output."""
+    return sft_helpers.tokenize_prompt_and_output(prompt_strs, output_strs, tokenizer)
 
 
 def run_compute_group_normalized_rewards(
@@ -78,82 +29,20 @@ def run_compute_group_normalized_rewards(
     advantage_eps: float,
     normalize_by_std: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """
-    Compute rewards for each group of rollout responses, 
-    normalized by the group size.
-
-    For more on GRPO, see:
-        DeepSeekMath: https://arxiv.org/abs/2402.03300
-        DeepSeek-R1: https://arxiv.org/abs/2501.12948
-
-    Args:
-        reward_fn: Callable[[str, str], dict[str, float]], 
-            scores the rollout responses against the ground truths, 
-            producing a dict with keys 
-            "reward", "format_reward", and "answer_reward".
-        rollout_responses: list[str], rollouts from the policy. 
-            The length of this list is 
-            `rollout_batch_size = n_prompts_per_rollout_batch * group_size`.
-        repeated_ground_truths: list[str], the ground truths for the examples. 
-            The length of this list is `rollout_batch_size`, 
-            because the ground truth for each example is repeated `group_size` times.
-        group_size: int, number of rollouts per group.
-        advantage_eps: float, epsilon to avoid division by zero
-            during group normalization.
-        normalize_by_std: bool, whether to normalize the rewards by
-            std(rewards).
-
-    Returns:
-        tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-            torch.Tensor of shape (rollout_batch_size,): 
-                group-normalized rewards for each rollout response.
-            torch.Tensor of shape (rollout_batch_size,): 
-                raw rewards for each rollout response.
-            dict[str, float]: metadata for the rewards of the rollout batch.
-                You may choose what you wish to log here
-                (some statistics of the rewards, etc.).
-    """
-    if len(rollout_responses) != len(repeated_ground_truths):
-        raise ValueError("rollout_responses and repeated_ground_truths must have same length")
-    if group_size <= 0:
-        raise ValueError("group_size must be positive")
-    if len(rollout_responses) % group_size != 0:
-        raise ValueError("rollout batch size must be divisible by group_size")
-
-    raw_rewards_list: list[float] = []
-    for response, gt in zip(rollout_responses, repeated_ground_truths):
-        reward_dict = reward_fn(response, gt)
-        raw_rewards_list.append(float(reward_dict["reward"]))
-
-    raw_rewards = torch.tensor(raw_rewards_list, dtype=torch.float32)
-    grouped = raw_rewards.view(-1, group_size)
-
-    group_means = grouped.mean(dim=1, keepdim=True)
-    centered = grouped - group_means
-
-    if normalize_by_std:
-        group_stds = grouped.std(dim=1, unbiased=True, keepdim=True)
-        normalized = centered / (group_stds + float(advantage_eps))
-    else:
-        normalized = centered
-
-    normalized_rewards = normalized.reshape(-1)
-
-    metadata = {
-        "reward_mean": float(raw_rewards.mean().item()),
-        "reward_std": float(raw_rewards.std(unbiased=False).item()),
-        "reward_min": float(raw_rewards.min().item()),
-        "reward_max": float(raw_rewards.max().item()),
-    }
-
-    return normalized_rewards, raw_rewards, metadata
+    """See reasoning_rl.grpo_helpers.compute_group_normalized_rewards."""
+    return grpo_helpers.compute_group_normalized_rewards(
+        reward_fn=reward_fn,
+        rollout_responses=rollout_responses,
+        repeated_ground_truths=repeated_ground_truths,
+        group_size=group_size,
+        advantage_eps=advantage_eps,
+        normalize_by_std=normalize_by_std,
+    )
 
 
 def run_compute_entropy(logits: torch.Tensor) -> torch.Tensor:
-    """Get the entropy of the logits (i.e., entropy of the final dimension)."""
-    log_probs = torch.log_softmax(logits, dim=-1)
-    probs = torch.exp(log_probs)
-    return -(probs * log_probs).sum(dim=-1)
+    """See reasoning_rl.sft_helpers.compute_entropy."""
+    return sft_helpers.compute_entropy(logits)
 
 
 def run_get_response_log_probs(
@@ -161,51 +50,22 @@ def run_get_response_log_probs(
     input_ids: torch.Tensor,
     labels: torch.Tensor,
     return_token_entropy: bool,
-) -> torch.Tensor:
-    """Get the conditional log-probs of the response given the prompt,
-        and optionally the entropy of the next token predictions.
+) -> dict[str, torch.Tensor]:
+    """See reasoning_rl.sft_helpers.get_response_log_probs.
 
-    Args:
-        model: PreTrainedModel, the model to score.
-        input_ids: torch.Tensor of shape (batch_size, sequence_length):
-            the tokenized prompt and output.
-        labels: torch.Tensor of shape (batch_size, sequence_length):
-            shifted input_ids.
-        return_token_entropy: bool, whether to return the entropy of the
-            next token predictions.
-
-    Returns:
-        dict[str, torch.Tensor]:
-            "log_probs": torch.Tensor of shape (batch_size, sequence_length):
-                the conditional log-probs of the response given the prompt.
-                Note that we have not masked out the token indices corresponding
-                to the prompt or padding; that is done in the train loop.
-            "token_entropy": Optional[torch.Tensor] of shape (batch_size, sequence_length):
-                the entropy of the next token predictions. As with the log-probs,
-                we have not masked out the token indices corresponding to the prompt
-                or padding; that is done in the train loop.
+    The test only needs values, so run in eval mode without gradients.
     """
     was_training = model.training
     model.eval()
-    param_dtype = next(model.parameters()).dtype
-    if param_dtype != torch.float32:
-        model = model.to(torch.float32)
     with torch.inference_mode():
-        logits = model(input_ids=input_ids).logits
-        log_probs_all = torch.log_softmax(logits, dim=-1)
-        log_probs = torch.gather(
-            log_probs_all, dim=-1, index=labels.long().unsqueeze(-1)
-        ).squeeze(-1)
-
-        output = {"log_probs": log_probs}
-        if return_token_entropy:
-            output["token_entropy"] = run_compute_entropy(logits)
-
+        output = sft_helpers.get_response_log_probs(
+            model=model,
+            input_ids=input_ids,
+            labels=labels,
+            return_token_entropy=return_token_entropy,
+        )
     if was_training:
         model.train()
-    if param_dtype != torch.float32:
-        model = model.to(param_dtype)
-
     return output
 
 
@@ -213,26 +73,10 @@ def run_compute_naive_policy_gradient_loss(
     raw_rewards_or_advantages: torch.Tensor,
     policy_log_probs: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute policy gradient loss using either raw rewards or advantages.
-
-    Args:
-        raw_rewards_or_advantages: torch.Tensor of shape (batch_size, 1): 
-            the raw rewards or advantages for each rollout response.
-        policy_log_probs: torch.Tensor of shape (batch_size, sequence_length): 
-            the log-probs of the policy.
-
-    Returns:
-        torch.Tensor of shape (batch_size, sequence_length): 
-            the policy gradient per-token loss.
-    """
-    if raw_rewards_or_advantages.ndim != 2 or raw_rewards_or_advantages.shape[1] != 1:
-        raise ValueError("raw_rewards_or_advantages must have shape (batch_size, 1)")
-    if policy_log_probs.ndim != 2:
-        raise ValueError("policy_log_probs must have shape (batch_size, sequence_length)")
-    if raw_rewards_or_advantages.shape[0] != policy_log_probs.shape[0]:
-        raise ValueError("batch dimension mismatch between rewards and log_probs")
-
-    return -raw_rewards_or_advantages.to(policy_log_probs.dtype) * policy_log_probs
+    """See reasoning_rl.grpo_helpers.compute_naive_policy_gradient_loss."""
+    return grpo_helpers.compute_naive_policy_gradient_loss(
+        raw_rewards_or_advantages, policy_log_probs
+    )
 
 
 def run_compute_grpo_clip_loss(
@@ -241,50 +85,10 @@ def run_compute_grpo_clip_loss(
     old_log_probs: torch.Tensor,
     cliprange: float,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute the GRPO-Clip loss.
-
-    Args:
-        advantages: torch.Tensor of shape (batch_size, 1): 
-            the advantages for each rollout response.
-        policy_log_probs: torch.Tensor of shape (batch_size, sequence_length): 
-            the log-probs of the policy.
-        old_log_probs: torch.Tensor of shape (batch_size, sequence_length): 
-            the log-probs of the old policy.
-        cliprange: float, the clip range for the ratio.
-
-    Returns:
-        tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            torch.Tensor of shape (batch_size, sequence_length): 
-                the GRPO-Clip per-token loss.
-            dict[str, torch.Tensor]: metadata for the GRPO-Clip loss 
-                (used to compute clip fraction).
-    """
-    if advantages.ndim != 2 or advantages.shape[1] != 1:
-        raise ValueError("advantages must have shape (batch_size, 1)")
-    if policy_log_probs.ndim != 2 or old_log_probs.ndim != 2:
-        raise ValueError("policy_log_probs and old_log_probs must have shape (batch_size, sequence_length)")
-    if policy_log_probs.shape != old_log_probs.shape:
-        raise ValueError("policy_log_probs and old_log_probs must have identical shape")
-    if advantages.shape[0] != policy_log_probs.shape[0]:
-        raise ValueError("batch dimension mismatch between advantages and log_probs")
-
-    adv = advantages.to(policy_log_probs.dtype)
-    ratio = torch.exp(policy_log_probs - old_log_probs)
-    clipped_ratio = torch.clamp(ratio, 1.0 - cliprange, 1.0 + cliprange)
-
-    lhs = ratio * adv
-    rhs = clipped_ratio * adv
-    objective = torch.minimum(lhs, rhs)
-    loss = -objective
-
-    metadata = {
-        "ratio": ratio,
-        "clipped_ratio": clipped_ratio,
-        "is_clipped_low": ratio < (1.0 - cliprange),
-        "is_clipped_high": ratio > (1.0 + cliprange),
-        "is_rhs_selected": rhs < lhs,
-    }
-    return loss, metadata
+    """See reasoning_rl.grpo_helpers.compute_grpo_clip_loss."""
+    return grpo_helpers.compute_grpo_clip_loss(
+        advantages, policy_log_probs, old_log_probs, cliprange
+    )
 
 
 def run_compute_policy_gradient_loss(
@@ -295,70 +99,21 @@ def run_compute_policy_gradient_loss(
     old_log_probs: torch.Tensor,
     cliprange: float,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """
-    Wrapper that delegates to the appropriate policy gradient loss function above.
-    """
-    if loss_type == "no_baseline":
-        if raw_rewards is None:
-            raise ValueError("raw_rewards is required for loss_type='no_baseline'")
-        return run_compute_naive_policy_gradient_loss(
-            raw_rewards_or_advantages=raw_rewards,
-            policy_log_probs=policy_log_probs,
-        ), {}
-
-    if loss_type == "reinforce_with_baseline":
-        if advantages is None:
-            raise ValueError("advantages is required for loss_type='reinforce_with_baseline'")
-        return run_compute_naive_policy_gradient_loss(
-            raw_rewards_or_advantages=advantages,
-            policy_log_probs=policy_log_probs,
-        ), {}
-
-    if loss_type == "grpo_clip":
-        if advantages is None:
-            raise ValueError("advantages is required for loss_type='grpo_clip'")
-        if old_log_probs is None:
-            raise ValueError("old_log_probs is required for loss_type='grpo_clip'")
-        if cliprange is None:
-            raise ValueError("cliprange is required for loss_type='grpo_clip'")
-        return run_compute_grpo_clip_loss(
-            advantages=advantages,
-            policy_log_probs=policy_log_probs,
-            old_log_probs=old_log_probs,
-            cliprange=cliprange,
-        )
-
-    raise ValueError(f"Unknown loss_type: {loss_type}")
+    """See reasoning_rl.grpo_helpers.compute_policy_gradient_loss."""
+    return grpo_helpers.compute_policy_gradient_loss(
+        policy_log_probs=policy_log_probs,
+        loss_type=loss_type,
+        raw_rewards=raw_rewards,
+        advantages=advantages,
+        old_log_probs=old_log_probs,
+        cliprange=cliprange,
+    )
 
 
 def run_masked_mean(tensor: torch.Tensor, mask: torch.Tensor, dim: int | None = None) -> torch.Tensor:
-    """Compute the mean of the tensor along a dimension,
-    considering only the elements with mask value 1.
+    """See reasoning_rl.grpo_helpers.masked_mean."""
+    return grpo_helpers.masked_mean(tensor, mask, dim)
 
-    Args:
-        tensor: torch.Tensor, the tensor to compute the mean of.
-        mask: torch.Tensor, the mask. We only take the mean over
-            the elements with mask value 1.
-        dim: int | None, the dimension to compute the mean along.
-            If None, sum over all non-masked elements and average
-            by their total count.
-
-    Returns:
-        torch.Tensor, the mean of the tensor along the specified
-            dimension, considering only the elements with mask value 1.
-    """
-    if tensor.shape != mask.shape:
-        raise ValueError("tensor and mask must have the same shape")
-
-    mask_f = mask.to(tensor.dtype)
-    masked = tensor * mask_f
-
-    if dim is None:
-        denom = mask_f.sum()
-        return masked.sum() / denom
-
-    denom = mask_f.sum(dim=dim)
-    return masked.sum(dim=dim) / denom
 
 def run_sft_microbatch_train_step(
     policy_log_probs: torch.Tensor,
@@ -366,16 +121,12 @@ def run_sft_microbatch_train_step(
     gradient_accumulation_steps: int,
     normalize_constant: int | None = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute the policy gradient loss and backprop its gradients for a microbatch.
-    """
-    norm = float(normalize_constant if normalize_constant is not None else 1.0)
-    denom = 2.0 * float(gradient_accumulation_steps) * norm
-    masked = policy_log_probs * response_mask.to(policy_log_probs.dtype)
-    loss = -masked.sum() / denom
-    loss.backward()
-    return loss, {}
+    """See reasoning_rl.sft_helpers.sft_microbatch_train_step."""
+    return sft_helpers.sft_microbatch_train_step(
+        policy_log_probs, response_mask, gradient_accumulation_steps, normalize_constant
+    )
 
-    
+
 def run_grpo_microbatch_train_step(
     policy_log_probs: torch.Tensor,
     response_mask: torch.Tensor,
@@ -386,49 +137,17 @@ def run_grpo_microbatch_train_step(
     old_log_probs: torch.Tensor | None = None,
     cliprange: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute the policy gradient loss and backprop its gradients for a microbatch.
-
-    Args:
-        policy_log_probs: torch.Tensor of shape (batch_size, sequence_length): 
-            the log-probs of the policy.
-        response_mask: torch.Tensor of shape (batch_size, sequence_length): 
-            the mask for the response.
-        gradient_accumulation_steps: int, the number of gradient accumulation steps.
-        loss_type: Literal["no_baseline", "reinforce_with_baseline", "grpo_clip"], 
-            the type of loss function to use.
-        raw_rewards: torch.Tensor | None, the raw rewards for each rollout response.
-            Needed for loss_type="no_baseline".
-        advantages: torch.Tensor | None, the advantages for each rollout response.
-            Needed for loss_type in {"reinforce_with_baseline", "grpo_clip"}.
-        old_log_probs: torch.Tensor | None, the log-probs of the old policy.
-            Needed for loss_type="grpo_clip".
-        cliprange: float | None, the clip range for the ratio. 
-            Needed for loss_type="grpo_clip".
-        constant_normalize_factor: int | None, provided if we want to sum over 
-            the sequence dimension and normalize by this constant factor
-            (as in Dr. GRPO).
-
-    Returns:
-        tuple[torch.Tensor, dict[str, torch.Tensor]]: 
-            the policy gradient loss and its metadata.
-    """
-    per_token_loss, metadata = run_compute_policy_gradient_loss(
+    """See reasoning_rl.grpo_helpers.grpo_microbatch_train_step."""
+    return grpo_helpers.grpo_microbatch_train_step(
         policy_log_probs=policy_log_probs,
+        response_mask=response_mask,
+        gradient_accumulation_steps=gradient_accumulation_steps,
         loss_type=loss_type,
         raw_rewards=raw_rewards,
         advantages=advantages,
         old_log_probs=old_log_probs,
         cliprange=cliprange,
     )
-
-    loss = run_masked_mean(
-        tensor=per_token_loss,
-        mask=response_mask,
-        dim=None,
-    ) / float(gradient_accumulation_steps)
-
-    loss.backward()
-    return loss, metadata
 
 
 def run_masked_normalize(
@@ -437,25 +156,8 @@ def run_masked_normalize(
     dim: int | None = None,
     normalize_constant: float = 1.0,
 ) -> torch.Tensor:
-    """Sum over a dimension and normalize by a constant,
-    considering only the elements with mask value 1.
-
-    Args:
-        tensor: torch.Tensor, the tensor to sum and normalize.
-        mask: torch.Tensor, the mask. We only consider elements
-            with mask value 1.
-        dim: int | None, the dimension to sum along before
-            normalization. If None, sum over all dimensions.
-        normalize_constant: float, the constant to divide by
-            for normalization.
-
-    Returns:
-        torch.Tensor, the normalized sum, where masked elements
-            (mask=0) don't contribute to the sum.
-    """
-    masked = tensor * mask.to(tensor.dtype)
-    summed = masked.sum() if dim is None else masked.sum(dim=dim)
-    return summed / normalize_constant
+    """See reasoning_rl.sft_helpers.masked_normalize."""
+    return sft_helpers.masked_normalize(tensor, mask, dim, normalize_constant)
 
 
 """Optional adapters for packed SFT data and instruction-tuning batches."""

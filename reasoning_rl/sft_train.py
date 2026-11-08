@@ -42,6 +42,11 @@ from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup
 
 from reasoning_rl.drgrpo_grader import question_only_reward_fn
+from reasoning_rl.sft_helpers import (
+    get_response_log_probs,
+    sft_microbatch_train_step,
+    tokenize_prompt_and_output,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +79,7 @@ def _wandb_init(args: argparse.Namespace) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Tokenization helpers (matches run_tokenize_prompt_and_output in adapters.py)
+# Tokenization helpers (shared, tested: reasoning_rl.sft_helpers)
 # ---------------------------------------------------------------------------
 
 def _encode_sft_example(
@@ -82,13 +87,10 @@ def _encode_sft_example(
     tokenizer: Any,
     max_seq_length: int,
 ) -> dict[str, Any]:
-    """Encode one SFT example into shifted input_ids / labels / response_mask.
+    """Encode one chat-format SFT example via ``tokenize_prompt_and_output``.
 
-    Layout (matching ``run_tokenize_prompt_and_output``):
-      full_ids  = prompt_ids ++ output_ids
-      input_ids = full_ids[:-1]
-      labels    = full_ids[1:]
-      response_mask[i] = 1 iff labels[i] is a response token
+    The prompt is the chat template applied to all but the last (assistant)
+    message; the output is the assistant content.
     """
     if not messages or messages[-1]["role"] != "assistant":
         raise ValueError("expected last message role assistant")
@@ -98,32 +100,10 @@ def _encode_sft_example(
     )
     output = messages[-1]["content"]
 
-    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
-    output_ids = tokenizer.encode(output, add_special_tokens=False)
-
-    if len(prompt_ids) + len(output_ids) > max_seq_length:
-        budget = max_seq_length - len(prompt_ids)
-        if budget < 1:
-            prompt_ids = prompt_ids[: max_seq_length - 1]
-            output_ids = output_ids[:1]
-        else:
-            output_ids = output_ids[:budget]
-
-    prompt_len = len(prompt_ids)
-    full_ids = prompt_ids + output_ids
-    full_len = len(full_ids)
-    seq_len = full_len - 1
-
-    input_ids = torch.tensor(full_ids[:-1], dtype=torch.long)
-    labels = torch.tensor(full_ids[1:], dtype=torch.long)
-
-    response_mask = torch.zeros(seq_len, dtype=torch.bool)
-    start = prompt_len - 1
-    end = full_len - 1
-    if start < end and start >= 0:
-        response_mask[start:end] = True
-
-    return {"input_ids": input_ids, "labels": labels, "response_mask": response_mask}
+    toks = tokenize_prompt_and_output(
+        [prompt], [output], tokenizer, max_seq_len=max_seq_length
+    )
+    return {k: v[0] for k, v in toks.items()}
 
 
 def _collate_batch(
@@ -381,24 +361,21 @@ def train_loop(args: argparse.Namespace) -> None:
         batch = {k: v.to(device) for k, v in batch.items()}
 
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
-            logits = model(
+            log_probs = get_response_log_probs(
+                model=model,
                 input_ids=batch["input_ids"],
+                labels=batch["labels"],
                 attention_mask=batch["attention_mask"],
-            ).logits
+            )["log_probs"]
 
-        # Adapter-style loss: -sum(log_probs * mask) / (2 * GA)
-        log_probs_all = torch.log_softmax(logits.float(), dim=-1)
-        log_probs = torch.gather(
-            log_probs_all, dim=-1, index=batch["labels"].unsqueeze(-1)
-        ).squeeze(-1)
-
-        mask_f = batch["response_mask"].to(log_probs.dtype)
-        masked = log_probs * mask_f
-        loss = -masked.sum() / (2.0 * args.gradient_accumulation_steps)
-        loss.backward()
+        _, step_meta = sft_microbatch_train_step(
+            policy_log_probs=log_probs,
+            response_mask=batch["response_mask"],
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
+        )
 
         n_resp_tokens = int(batch["response_mask"].sum().item())
-        running_nll += float(-masked.sum().item())
+        running_nll += float(step_meta["nll_sum"].item())
         running_ntok += n_resp_tokens
         accum += 1
 
