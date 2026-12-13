@@ -17,7 +17,7 @@ else
     uv lock --python 3.12
     cp uv.lock uv-gpu.lock
 fi
-uv sync --frozen --python 3.12 --extra sft
+uv sync --frozen --python 3.12 --extra train
 "$PY" -c "import torch, vllm, transformers; print('torch', torch.__version__, '| vllm', vllm.__version__, '| transformers', transformers.__version__, '| cuda', torch.cuda.is_available())"
 
 # Course data bundle -> data/{countdown,intellect_math}

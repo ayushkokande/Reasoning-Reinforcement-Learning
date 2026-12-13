@@ -8,7 +8,7 @@
 # checkpoints/<run>. A run with results/<run>/DONE is skipped, so rerunning this
 # script resumes the queue. Progress: results/status.tsv.
 #
-#   tmux new -d -s a3 'WANDB_BASE_URL=... WANDB_ENTITY=... bash scripts/run_all.sh'
+#   tmux new -d -s runs 'WANDB_BASE_URL=... bash scripts/run_all.sh'
 set -uo pipefail
 cd "$(dirname "$0")/.."
 source scripts/env.sh
@@ -114,7 +114,7 @@ STD_RUN=$(pick "$NORM_RUN" grpo_no_std) || stop "no finished std-norm run"
 STD=$(pick --field use_std_normalization "$STD_RUN") || stop "cannot read $STD_RUN config"
 status phase:grpo_std_norm "finished; best=$STD_RUN"
 
-# Off-policy GRPO (optional part): several GRPO-Clip steps per rollout batch,
+# Off-policy GRPO: several GRPO-Clip steps per rollout batch,
 # otherwise the best settings so far. On-policy GRPO-Clip has the same gradient
 # as reinforce_with_baseline, so $STD_RUN is the comparison point.
 OFF=(--learning-rate "$LR" --loss-type grpo_clip --length-normalization "$NORM")

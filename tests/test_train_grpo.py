@@ -1,22 +1,22 @@
 import copy
-from pathlib import Path
 
 import pytest
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import GPT2Config, GPT2LMHeadModel
 
 from reasoning_rl.objectives import policy_gradient_backward
 from reasoning_rl.policy import response_log_probs
 from reasoning_rl.train_grpo import update_policy
 
-TINY_MODEL = Path(__file__).parent / "fixtures" / "tiny-gpt2"
 N, T = 16, 12
 
 
 @pytest.fixture
 def policy():
     torch.manual_seed(0)
-    return AutoModelForCausalLM.from_pretrained(TINY_MODEL)
+    config = GPT2Config(vocab_size=1000, n_positions=T, n_embd=64, n_layer=2, n_head=2)
+    # dropout would make the two update paths draw different masks
+    return GPT2LMHeadModel(config).eval()
 
 
 @pytest.fixture

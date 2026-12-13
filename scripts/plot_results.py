@@ -8,19 +8,16 @@ Saves PNGs to --out and prints Markdown tables for the README.
 from __future__ import annotations
 
 import argparse
-import csv
-import json
 import math
-import re
-from collections import defaultdict
 from pathlib import Path
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from results_io import read_json, read_metrics, stage_winners
 
-# Same categorical order as the dashboard, assigned in order and never cycled.
+# Same series colors as the dashboard.
 PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 plt.rcParams.update(
     {
@@ -44,20 +41,6 @@ def steps_per_epoch(cfg: dict) -> int:
     return math.ceil(math.ceil(n / cfg["per_device_batch_size"]) / cfg["gradient_accumulation_steps"])
 
 
-def load_metrics(run_dir: Path) -> dict[str, list[tuple[int, float]]]:
-    series: dict[str, list[tuple[int, float]]] = defaultdict(list)
-    path = run_dir / "metrics.csv"
-    if path.exists():
-        with open(path, newline="") as f:
-            for row in csv.DictReader(f):
-                series[row["key"]].append((int(row["step"]), float(row["value"])))
-    return {k: sorted(v) for k, v in series.items()}
-
-
-def load_json(path: Path) -> dict:
-    return json.loads(path.read_text()) if path.exists() else {}
-
-
 def smooth(values: list[float], k: int = 10) -> list[float]:
     return [sum(values[max(0, i - k + 1) : i + 1]) / len(values[max(0, i - k + 1) : i + 1]) for i in range(len(values))]
 
@@ -68,23 +51,11 @@ def plot_series(ax, series, label, **kw) -> None:
         ax.plot(xs, ys, label=label, **kw)
 
 
-def winners(results: Path) -> dict[str, str]:
-    """Runs picked by run_all.sh at each GRPO stage, read from status.tsv."""
-    picked = {}
-    status = results / "status.tsv"
-    if status.exists():
-        for line in status.read_text().splitlines():
-            m = re.search(r"phase:(grpo_\w+)\tfinished; best=(\S+)", line)
-            if m:
-                picked[m.group(1)] = m.group(2)
-    return picked
-
-
 def sft_figures(results: Path, out: Path) -> None:
     fig, (ax_loss, ax_acc) = plt.subplots(1, 2, figsize=(11, 4))
     for run, label in SFT_RUNS:
-        m = load_metrics(results / run)
-        cfg = load_json(results / run / "config.json")
+        m = read_metrics(results / run)
+        cfg = read_json(results / run / "config.json")
         if "train/loss" not in m or not cfg:
             continue
         # x in epochs, so runs of different lengths line up
@@ -105,10 +76,10 @@ def sft_figures(results: Path, out: Path) -> None:
 def grpo_lr_figure(results: Path, out: Path) -> None:
     fig, (ax_train, ax_val) = plt.subplots(1, 2, figsize=(11, 4))
     for run in LR_RUNS:
-        cfg = load_json(results / run / "config.json")
+        cfg = read_json(results / run / "config.json")
         if not cfg:
             continue
-        m = load_metrics(results / run)
+        m = read_metrics(results / run)
         lr = cfg["learning_rate"]
         if "train/reward_mean" in m:
             xs, ys = zip(*m["train/reward_mean"])
@@ -124,7 +95,7 @@ def grpo_lr_figure(results: Path, out: Path) -> None:
 
 
 def grpo_ablation_figure(results: Path, out: Path) -> None:
-    w = winners(results)
+    w = stage_winners(results)
     lr_run = w.get("grpo_lr", "grpo_lr1e-5")
     loss_run = w.get("grpo_baseline", lr_run)
     norm_run = w.get("grpo_length_norm", loss_run)
@@ -136,8 +107,8 @@ def grpo_ablation_figure(results: Path, out: Path) -> None:
     fig, axes = plt.subplots(2, 3, figsize=(14, 7), sharex=True)
     for col, (title, control, variant) in enumerate(pairs):
         for run in (control, variant):
-            m = load_metrics(results / run)
-            label = describe(load_json(results / run / "config.json")) or run
+            m = read_metrics(results / run)
+            label = describe(read_json(results / run / "config.json")) or run
             plot_series(axes[0, col], m.get("eval/val_reward"), label, marker=".")
             plot_series(axes[1, col], m.get("eval/val_response_length"), label, marker=".")
         axes[0, col].set(title=title, ylabel="validation reward")
@@ -153,15 +124,15 @@ def updates_per_batch(cfg: dict) -> int:
 
 
 def grpo_off_policy_figure(results: Path, out: Path) -> None:
-    w = winners(results)
+    w = stage_winners(results)
     reference = w.get("grpo_std_norm", w.get("grpo_lr", "grpo_lr1e-5"))
     runs = [reference, "grpo_offpolicy_e2", "grpo_offpolicy_e4", "grpo_offpolicy_e2_tb8"]
     fig, (ax_val, ax_fmt, ax_clip) = plt.subplots(1, 3, figsize=(15, 4))
     for run in runs:
-        cfg = load_json(results / run / "config.json")
+        cfg = read_json(results / run / "config.json")
         if not cfg:
             continue
-        m = load_metrics(results / run)
+        m = read_metrics(results / run)
         n = updates_per_batch(cfg)
         epochs = cfg.get("epochs_per_rollout_batch") or 1
         label = (
@@ -191,31 +162,51 @@ def describe(cfg: dict) -> str:
     return f"{cfg['loss_type']}, {cfg['length_normalization']}, {std}"
 
 
-def tables(results: Path) -> None:
-    base = load_json(results / "baseline_test" / "test.json")
-    print("| Model | MATH test | Intellect test |\n|---|---|---|")
-    print(
-        f"| Qwen2.5-Math-1.5B (zero-shot) | {base.get('math_accuracy', float('nan')):.3f} | {base.get('intellect_accuracy', float('nan')):.3f} |"
-    )
-    for run, label in SFT_RUNS:
-        t = load_json(results / f"{run}_test" / "test.json")
-        if t:
-            print(f"| SFT, {label} examples | {t['math_accuracy']:.3f} | {t['intellect_accuracy']:.3f} |")
+def row(*cells) -> str:
+    return "| " + " | ".join(f"{c:.3f}" if isinstance(c, float) else str(c) for c in cells) + " |"
 
-    print(
-        "\n| Run | LR | Loss | Length norm | Std norm | Steps / batch | Best val reward | Val reward, last 3 "
-        "| Test reward (1024) | Test format |"
-    )
-    print("|---|---|---|---|---|---|---|---|---|---|")
+
+def tables(results: Path) -> None:
+    nan = float("nan")
+    base = read_json(results / "baseline_test" / "test.json")
+    print(row("Model", "MATH test", "Intellect test") + "\n|---|---|---|")
+    print(row("Qwen2.5-Math-1.5B (zero-shot)", base.get("math_accuracy", nan), base.get("intellect_accuracy", nan)))
+    for run, label in SFT_RUNS:
+        t = read_json(results / f"{run}_test" / "test.json")
+        if t:
+            print(row(f"SFT, {label} examples", t["math_accuracy"], t["intellect_accuracy"]))
+
+    header = [
+        "Run",
+        "LR",
+        "Loss",
+        "Length norm",
+        "Std norm",
+        "Steps / batch",
+        "Best val reward",
+        "Val reward, last 3",
+        "Test reward (1024)",
+        "Test format",
+    ]
+    print("\n" + row(*header) + "\n|" + "---|" * len(header))
     for run_dir in sorted(results.glob("grpo_*")):
-        cfg, test = load_json(run_dir / "config.json"), load_json(run_dir / "test.json")
-        val = [v for _, v in load_metrics(run_dir).get("eval/val_reward", [])]
+        cfg, test = read_json(run_dir / "config.json"), read_json(run_dir / "test.json")
+        val = [v for _, v in read_metrics(run_dir).get("eval/val_reward", [])]
         if not cfg or not val:
             continue
         print(
-            f"| {run_dir.name} | {cfg['learning_rate']:g} | {cfg['loss_type']} | {cfg['length_normalization']} "
-            f"| {'yes' if cfg['use_std_normalization'] else 'no'} | {updates_per_batch(cfg)} | {max(val):.3f} | {sum(val[-3:]) / len(val[-3:]):.3f} "
-            f"| {test.get('reward', float('nan')):.3f} | {test.get('format_reward', float('nan')):.3f} |"
+            row(
+                run_dir.name,
+                f"{cfg['learning_rate']:g}",
+                cfg["loss_type"],
+                cfg["length_normalization"],
+                "yes" if cfg["use_std_normalization"] else "no",
+                updates_per_batch(cfg),
+                max(val),
+                sum(val[-3:]) / len(val[-3:]),
+                test.get("reward", nan),
+                test.get("format_reward", nan),
+            )
         )
 
 

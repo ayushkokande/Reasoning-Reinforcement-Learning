@@ -12,7 +12,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING
 
 from tqdm import tqdm
 
@@ -25,56 +25,53 @@ if TYPE_CHECKING:
 MAX_TOKENS = 2048
 
 
-def evaluate(llm: LLM, prompts: list[str], ground_truths: list[str]) -> float:
+def grade(llm: LLM, prompts: list[str], answers: list[str], max_tokens: int = MAX_TOKENS) -> list[dict]:
+    """Greedy-decode every prompt; one record per prompt with the output and its rewards."""
     from vllm import SamplingParams
 
-    outputs = llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS))
-    correct = 0.0
-    for out, gt in zip(tqdm(outputs, desc="grading"), ground_truths):
-        correct += math_reward(out.outputs[0].text, gt)["reward"]
-    return correct / len(outputs) if outputs else 0.0
+    outputs = llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=max_tokens))
+    records = []
+    for out, answer in zip(tqdm(outputs, desc="grading", leave=False), answers):
+        text = out.outputs[0].text
+        records.append({"model_output": text, **math_reward(text, answer)})
+    return records
 
 
-def evaluate_math_baseline(
-    llm: LLM,
-    prompt_template: str,
-    max_examples: int | None,
-    log_fp: TextIO,
-) -> tuple[float, dict[str, int]]:
+def math_accuracy(llm: LLM, prompts: list[str], answers: list[str], max_tokens: int = MAX_TOKENS) -> float:
+    records = grade(llm, prompts, answers, max_tokens)
+    return sum(r["reward"] for r in records) / len(records) if records else 0.0
+
+
+def math_baseline(llm: LLM, template: str, max_examples: int | None, log_path: Path) -> dict[str, float]:
     """Zero-shot MATH accuracy, with outputs bucketed by (format, answer) reward.
 
-    Every example is written to ``log_fp`` as one JSON line.
+    Every example is written to ``log_path`` as one JSON line.
     """
-    from vllm import SamplingParams
-
     problems, answers = math_examples("test", max_examples)
-    n = len(problems)
-    prompts = [math_prompt(prompt_template, p) for p in problems]
-    outputs = llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS))
-
-    counts = {"cat_both_1": 0, "cat_fmt1_ans0": 0, "cat_fmt0": 0, "n": n}
-    total = 0.0
-    for i, (problem, answer, out) in enumerate(zip(problems, answers, tqdm(outputs, desc="MATH baseline"))):
-        text = out.outputs[0].text
-        r = math_reward(text, answer)
-        total += r["reward"]
-        if not r["format_reward"]:
-            counts["cat_fmt0"] += 1
-        elif r["answer_reward"]:
-            counts["cat_both_1"] += 1
-        else:
-            counts["cat_fmt1_ans0"] += 1
-        record = {
-            "index": i,
-            "problem": problem,
-            "ground_truth": answer,
-            "model_output": text,
-            "format_reward": r["format_reward"],
-            "answer_reward": r["answer_reward"],
-            "reward": r["reward"],
-        }
-        log_fp.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return (total / n if n else 0.0), counts
+    records = grade(llm, [math_prompt(template, p) for p in problems], answers)
+    counts = {"cat_both_1": 0, "cat_fmt1_ans0": 0, "cat_fmt0": 0}
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "w", encoding="utf-8") as f:
+        for i, (problem, answer, r) in enumerate(zip(problems, answers, records)):
+            if not r["format_reward"]:
+                counts["cat_fmt0"] += 1
+            elif r["answer_reward"]:
+                counts["cat_both_1"] += 1
+            else:
+                counts["cat_fmt1_ans0"] += 1
+            f.write(
+                json.dumps({"index": i, "problem": problem, "ground_truth": answer, **r}, ensure_ascii=False) + "\n"
+            )
+    n = len(records)
+    for label, key in [
+        ("format=1 answer=1", "cat_both_1"),
+        ("format=1 answer=0", "cat_fmt1_ans0"),
+        ("format=0", "cat_fmt0"),
+    ]:
+        print(f"{label:18s} {counts[key]:5d}  ({100 * counts[key] / max(n, 1):.2f}%)")
+    acc = sum(r["reward"] for r in records) / n if n else 0.0
+    print(f"MATH accuracy: {acc:.4f}")
+    return {"math_accuracy": acc, **counts, "n": n}
 
 
 def main() -> None:
@@ -98,18 +95,7 @@ def main() -> None:
     results: dict[str, object] = {"model": args.model}
 
     if args.math_baseline:
-        args.log_jsonl.parent.mkdir(parents=True, exist_ok=True)
-        with open(args.log_jsonl, "w", encoding="utf-8") as log_fp:
-            acc, counts = evaluate_math_baseline(llm, template, args.max_examples, log_fp)
-        n = counts["n"]
-        for label, key in [
-            ("format=1 answer=1", "cat_both_1"),
-            ("format=1 answer=0", "cat_fmt1_ans0"),
-            ("format=0", "cat_fmt0"),
-        ]:
-            print(f"{label:18s} {counts[key]:5d}  ({100 * counts[key] / n:.2f}%)")
-        print(f"MATH accuracy: {acc:.4f}")
-        results.update({"math_accuracy": acc, **counts})
+        results.update(math_baseline(llm, template, args.max_examples, args.log_jsonl))
     else:
         if not args.math_only:
             try:
@@ -117,15 +103,14 @@ def main() -> None:
             except FileNotFoundError as e:
                 print(f"skipping Intellect: {e}", file=sys.stderr)
             else:
-                acc = evaluate(llm, prompts, gts)
+                acc = math_accuracy(llm, prompts, gts)
                 print(f"Intellect accuracy: {acc:.4f} (n={len(prompts)})")
                 results.update({"intellect_accuracy": acc, "intellect_n": len(prompts)})
 
         problems, answers = math_examples("test", args.max_examples)
-        prompts = [math_prompt(template, p) for p in problems]
-        acc = evaluate(llm, prompts, answers)
-        print(f"MATH accuracy: {acc:.4f} (n={len(prompts)})")
-        results.update({"math_accuracy": acc, "math_n": len(prompts)})
+        acc = math_accuracy(llm, [math_prompt(template, p) for p in problems], answers)
+        print(f"MATH accuracy: {acc:.4f} (n={len(problems)})")
+        results.update({"math_accuracy": acc, "math_n": len(problems)})
 
     if args.results_json is not None:
         args.results_json.parent.mkdir(parents=True, exist_ok=True)

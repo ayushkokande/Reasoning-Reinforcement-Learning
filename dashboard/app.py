@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import sys
 from pathlib import Path
 
@@ -19,9 +18,9 @@ import streamlit as st
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))  # repo checkout; in the Space build reasoning_rl sits next to this file
-DATA = Path(os.environ.get("DASHBOARD_DATA", HERE / "data"))
+DATA = HERE / "data"
 
-# Categorical slots, assigned in order and never cycled.
+# Series colors, in order.
 PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 INK_2 = "#666666"
 
@@ -90,14 +89,14 @@ picks = results.get("selections", {})
 st.title("Math reasoning with SFT and GRPO")
 st.caption(
     "Qwen2.5-Math-1.5B: zero-shot baseline, supervised fine-tuning on math reasoning traces, and "
-    f"reinforcement learning (GRPO) on Countdown. Data updated {results['updated']}."
+    "reinforcement learning (GRPO) on Countdown."
 )
 
-# ---- headline numbers
+# headline numbers
 best_sft = max((r for r in sft if r["test"]), key=lambda r: r["test"]["math_accuracy"], default=None)
 done_grpo = [r for r in grpo.values() if r["test"]]
 best_grpo = max(done_grpo, key=lambda r: r["test"]["reward"], default=None)
-c = st.columns(4)
+c = st.columns(3)
 base_math = base["test"].get("math_accuracy")
 if base_math is not None:
     c[0].metric(
@@ -118,17 +117,14 @@ if best_grpo:
         delta=f"{(best_grpo['test']['reward'] - start) * 100:+.1f} pts vs step 0",
         help=best_grpo["run"],
     )
-n_total = len(results["sft"]) + max(len(grpo), 9)
-n_done = sum(r["state"] == "done" for r in results["sft"]) + sum(r["state"] == "done" for r in grpo.values())
-c[3].metric("Training runs finished", f"{n_done} / {n_total}")
 
 tabs = st.tabs(["Baseline", "SFT", "GRPO", "Off-policy GRPO", "Samples", "Reward checker", "Setup"])
 
-# ---- baseline
+# baseline
 with tabs[0]:
     m = base["math"]
     if not m:
-        st.info("Baseline not exported yet.")
+        st.info("Baseline not exported.")
     else:
         st.markdown(
             f"Zero-shot, the base model solves **{m['math_accuracy']:.1%}** of 500 MATH test problems. "
@@ -159,10 +155,10 @@ with tabs[0]:
                     st.markdown(f"**Reference answer:** `{ex['ground_truth']}`")
                     st.code(ex["model_output"], language=None, wrap_lines=True)
 
-# ---- SFT
+# SFT
 with tabs[1]:
     if not sft:
-        st.info("No SFT runs exported yet.")
+        st.info("No SFT runs exported.")
     else:
         names = {
             r["run"]: (
@@ -243,7 +239,7 @@ with tabs[1]:
         )
 
 
-# ---- GRPO comparisons
+# GRPO comparisons
 def grpo_label(run: dict, factor: str) -> str:
     cfg = run["config"]
     if factor == "lr":
@@ -286,7 +282,7 @@ def comparison(name: str, key: str) -> None:
     factor, run_names = COMPARISONS[name]
     runs = [grpo[r] for r in dict.fromkeys(run_names) if r in grpo]
     if not runs:
-        st.info("These runs have not started yet.")
+        st.info("No runs exported for this comparison.")
         return
     labels = {r["run"]: grpo_label(r, factor) for r in runs}
     order = list(labels.values())
@@ -301,7 +297,6 @@ def comparison(name: str, key: str) -> None:
         [
             {
                 "run": labels[r["run"]],
-                "status": r["state"],
                 "best val reward": max((v for _, v in r["series"].get("eval/val_reward", [])), default=None),
                 "final val reward": (r["series"].get("eval/val_reward") or [[None, None]])[-1][1],
                 "test reward (1024)": r["test"].get("reward"),
@@ -315,7 +310,7 @@ def comparison(name: str, key: str) -> None:
 
 with tabs[2]:
     if not grpo:
-        st.info("No GRPO runs exported yet. They start after the SFT sweep.")
+        st.info("No GRPO runs exported.")
     else:
         st.markdown(
             "Each step samples 8 responses for each of 2 Countdown prompts, scores them with the rule-based "
@@ -334,17 +329,17 @@ with tabs[3]:
     )
     comparison("Off-policy", "off")
 
-# ---- samples
+# samples
 with tabs[4]:
     if not rollouts:
-        st.info("No sampled responses exported yet.")
+        st.info("No sampled responses exported.")
     else:
         run = st.selectbox("Run", list(rollouts), index=list(rollouts).index(std_run) if std_run in rollouts else 0)
         split = st.radio("Responses", ["validation (greedy)", "training group (sampled)"], horizontal=True)
         recs = [r for r in rollouts[run] if r["split"] == ("val" if split.startswith("validation") else "train")]
         steps = sorted({r["step"] for r in recs})
         if not steps:
-            st.info("Nothing saved for this split yet.")
+            st.info("Nothing saved for this split.")
         else:
             step = st.select_slider("Step", steps, value=steps[-1])
             for r in [r for r in recs if r["step"] == step]:
@@ -355,7 +350,7 @@ with tabs[4]:
                 )
                 st.code(r["response"], language=None, wrap_lines=True)
 
-# ---- reward checker
+# reward checker
 with tabs[5]:
     try:
         from reasoning_rl.rewards import countdown_reward, math_reward
@@ -385,7 +380,7 @@ with tabs[5]:
             r = math_reward(response, reference)
             st.markdown(f"format reward **{r['format_reward']:.0f}** · answer reward **{r['answer_reward']:.0f}**")
 
-# ---- setup
+# setup
 with tabs[6]:
     g = next(iter(grpo.values()), None)
     st.markdown(
@@ -410,7 +405,3 @@ Countdown by checking that the equation in the `<answer>` tag uses each number o
             f"train batch {cfg['train_batch_size']} in {cfg['gradient_accumulation_steps']} microbatches; "
             "AdamW (betas 0.9, 0.95, no weight decay), gradient clipping at 1.0."
         )
-    findings = HERE / "findings.md"
-    if findings.exists():
-        st.subheader("Findings")
-        st.markdown(findings.read_text())

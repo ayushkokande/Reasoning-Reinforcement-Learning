@@ -36,6 +36,7 @@ scripts/
   select_best.py   pick the best GRPO run of a sweep
   plot_results.py  figures and tables from results/
   export_dashboard.py  results/ -> dashboard/data/
+  results_io.py    readers for results/, shared by the scripts above
   build_space.sh   assemble the Hugging Face Space
 dashboard/         Streamlit app over the results (Hugging Face Space)
 tests/
@@ -80,8 +81,8 @@ finished. The GRPO ablations start from whichever setting won the previous
 comparison, by mean validation reward over the last three evaluations.
 
 ```sh
-python scripts/plot_results.py      # figures/ + Markdown tables
-python scripts/export_dashboard.py  # dashboard/data/ for the Streamlit app
+uv run --extra train python scripts/plot_results.py  # figures/ + Markdown tables
+python scripts/export_dashboard.py                   # dashboard/data/ for the Streamlit app
 uv run --with streamlit streamlit run dashboard/app.py
 ```
 
@@ -146,7 +147,7 @@ prompts with the final weights, both greedy.
 
 The Instruct model starts at 0.104 validation reward. Only 17% of its first
 answers are well formed; most put the result in `\boxed{}` with no answer tags.
-The handout's reference implementation reaches about 0.37 with the same
+The course's reference implementation reaches about 0.37 with the same
 defaults.
 
 | Run | LR | Loss | Length norm | Std norm | Steps / batch | Best val | Val, last 3 | Test (1024) | Test format |

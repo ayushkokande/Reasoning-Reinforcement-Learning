@@ -26,19 +26,11 @@ from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup
 
 from reasoning_rl.data import intellect_examples, load_prompt, math_examples, math_prompt, pad_batch, sft_dataset
+from reasoning_rl.evaluate import math_accuracy
 from reasoning_rl.objectives import sft_backward
 from reasoning_rl.policy import response_log_probs
 from reasoning_rl.rewards import math_reward
 from reasoning_rl.tracking import RunRecorder, init_wandb
-
-
-@torch.no_grad()
-def _accuracy_vllm(llm: Any, prompts: list[str], answers: list[str], max_tokens: int) -> float:
-    from vllm import SamplingParams
-
-    outputs = llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=max_tokens))
-    correct = sum(math_reward(o.outputs[0].text, a)["reward"] for o, a in zip(outputs, answers))
-    return correct / len(prompts) if prompts else 0.0
 
 
 @torch.no_grad()
@@ -113,7 +105,7 @@ def train(args: argparse.Namespace) -> None:
 
     def accuracy(prompts: list[str], answers: list[str]) -> float:
         if llm is not None:
-            return _accuracy_vllm(llm, prompts, answers, args.eval_max_new_tokens)
+            return math_accuracy(llm, prompts, answers, args.eval_max_new_tokens)
         return _accuracy_generate(model, tokenizer, prompts, answers, device, args.eval_max_new_tokens)
 
     def run_eval(step: int, eval_step: int) -> None:
