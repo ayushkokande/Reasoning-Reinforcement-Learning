@@ -1,32 +1,37 @@
-# Math Reasoning with Reinforcement Learning
+---
+title: Math Reasoning with SFT and GRPO
+colorFrom: blue
+colorTo: gray
+sdk: streamlit
+sdk_version: 1.68.0
+python_version: "3.12"
+app_file: app.py
+pinned: false
+short_description: Results browser for SFT and GRPO on Qwen2.5-Math-1.5B
+---
 
-Interactive dashboard for a project that improves a 1.5B language model's
-mathematical reasoning with **supervised finetuning (SFT)** and **Group-Relative
-Policy Optimization (GRPO)**, on `Qwen2.5-Math-1.5B`.
+# Results browser
 
-## Run
+Streamlit app over the experiment results: the zero-shot baseline, the SFT
+size sweep, the GRPO learning-rate sweep and ablations, off-policy GRPO,
+sampled responses, and a live checker for both reward functions.
+
+Run it from the repo root:
 
 ```sh
+python scripts/export_dashboard.py              # results/ -> dashboard/data/
 uv run --with streamlit streamlit run dashboard/app.py
 ```
 
-Opens at http://localhost:8501. No GPU required — the reward function is pure Python.
+## Hugging Face Space
 
-## Tabs
+`scripts/build_space.sh` assembles a self-contained copy in `build/space/`
+(this app, its data, and the reward code it needs). Upload that folder to a
+Streamlit Space:
 
-| Tab | What |
-|---|---|
-| **Overview** | Pipeline diagram + headline results |
-| **🎮 Reward Playground** | *Live.* Type a model response + target answer and watch the math reward function score it — checks mathematical equivalence of fractions, decimals, and LaTeX. Runs in-browser on CPU. |
-| **Baseline** | Zero-shot accuracy + a breakdown of *why* the base model fails |
-| **SFT** | How accuracy scales with training-set size |
-| **GRPO** | Reinforcement-learning reward curve + four ablations (learning rate, baseline, length norm, std norm) and example responses |
-| **📐 Approach** | The methods: evaluation, SFT, GRPO, and reward design |
+```sh
+bash scripts/build_space.sh
+hf upload <user>/<space> build/space . --repo-type space
+```
 
-## Files
-
-- `app.py` — the Streamlit app
-- `data.py` — all result numbers (single source of truth)
-- `assets/` — result figures
-
-To update numbers, edit `data.py` only.
+This README's header is the Space configuration.

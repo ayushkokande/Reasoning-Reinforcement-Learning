@@ -1,0 +1,579 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>A3-New: Asynchronous and Pipelined Reasoning RL</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"
+  onload="renderMathInElement(document.body,{delimiters:[{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false}],throwOnError:false});document.body.setAttribute('data-ready','1');"></script>
+<style>
+  @page {
+    size: letter;
+    margin: 0.95in 1in 0.9in 1in;
+    @bottom-center { content: counter(page); font-family: "Latin Modern Roman", "CMU Serif", Georgia, serif; font-size: 10pt; }
+  }
+  :root { --ink:#111; --muted:#555; --rule:#222; --box:#f6f6f6; }
+  html { font-size: 10.6pt; }
+  body {
+    font-family: "Latin Modern Roman", "CMU Serif", "Computer Modern", Georgia, "Times New Roman", serif;
+    color: var(--ink); background: #fff; line-height: 1.38; margin: 0;
+    counter-reset: sec;
+  }
+  h1.title { text-align:center; font-size: 17pt; font-weight: normal; margin: 0 0 0.3em; }
+  .subtitle { text-align:center; font-size: 12pt; margin: 0 0 0.2em; }
+  .term { text-align:center; margin: 0.6em 0 1.4em; }
+  .notice { font-size: 9.6pt; border-left: 3px solid #999; padding: 0.3em 0.8em; margin: 0 0 1.2em; color:#333; }
+  h2 { font-size: 13.5pt; margin: 1.5em 0 0.5em; counter-increment: sec; counter-reset: sub; break-after: avoid; }
+  h2::before { content: counter(sec) "\2003"; }
+  h3 { font-size: 11.3pt; margin: 1.2em 0 0.4em; counter-increment: sub; break-after: avoid; }
+  h3::before { content: counter(sec) "." counter(sub) "\2003"; }
+  h4 { font-size: 10.6pt; margin: 1em 0 0.3em; break-after: avoid; }
+  p { margin: 0.45em 0; text-align: justify; hyphens: auto; }
+  ul, ol { margin: 0.35em 0 0.5em; padding-left: 1.6em; }
+  li { margin: 0.18em 0; }
+  code, pre, .mono { font-family: "Latin Modern Mono", "CMU Typewriter Text", Menlo, Consolas, monospace; font-size: 9.2pt; }
+  pre { background: #fafafa; border: 1px solid #ddd; padding: 0.55em 0.75em; white-space: pre-wrap; break-inside: avoid; margin: 0.5em 0; line-height: 1.3; }
+  .problem { border: 1.2px solid var(--rule); margin: 0.9em 0; break-inside: auto; }
+  .problem > .ph { background: #ececec; border-bottom: 1px solid var(--rule); padding: 0.3em 0.7em; font-weight: bold; display:flex; justify-content: space-between; }
+  .problem > .pb { padding: 0.45em 0.9em 0.6em; }
+  .algo { border-top: 1.5px solid var(--rule); border-bottom: 1.5px solid var(--rule); margin: 0.9em 0; padding: 0.2em 0 0.4em; break-inside: avoid; }
+  .algo .at { border-bottom: 1px solid var(--rule); padding: 0.15em 0 0.25em; margin-bottom: 0.3em; }
+  .algo ol { counter-reset: none; margin: 0; padding-left: 2.2em; font-size: 10pt; }
+  .algo ol ol { padding-left: 1.4em; }
+  table { border-collapse: collapse; margin: 0.6em auto; font-size: 9.6pt; break-inside: avoid; }
+  th, td { border-top: 1px solid #999; border-bottom: 1px solid #999; padding: 0.25em 0.6em; text-align: left; vertical-align: top; }
+  thead th { border-top: 1.5px solid #222; border-bottom: 1.2px solid #222; }
+  tbody tr:last-child td { border-bottom: 1.5px solid #222; }
+  .cap { text-align: center; font-size: 9.6pt; margin: 0.3em 0 1em; }
+  figure { margin: 0.8em 0; break-inside: avoid; }
+  .tip { font-size: 10pt; }
+  .small { font-size: 9.4pt; }
+  .refs p { text-align: left; padding-left: 1.5em; text-indent: -1.5em; font-size: 9.6pt; margin: 0.35em 0; }
+  .pagebreak { break-before: page; }
+  .center { text-align: center; }
+</style>
+</head>
+<body>
+
+<h1 class="title">Building LLM Reasoners Assignment 3-New:<br>Asynchronous and Pipelined Reasoning RL</h1>
+<p class="subtitle">A project extension to Assignment 3 (Reasoning RL)</p>
+<p class="term">Spring 2026</p>
+
+<div class="notice">
+This document is an <b>unofficial project extension</b> written for this repository. It is not an NYU course
+document and is not issued by the course staff. It builds directly on Assignment 3 (a3.pdf), which is itself a
+modified version of Assignment 5 from Stanford CS336; all credit for that material goes to its original authors.
+Everything here assumes you have completed the required parts of Assignment 3 (A3).
+</div>
+
+<h2>Assignment Overview</h2>
+
+<p>In A3 you trained Qwen 2.5 Math 1.5B with GRPO on Countdown using a strictly <em>synchronous</em> loop: load the
+policy into vLLM, generate a rollout batch, score it, take one gradient step, and repeat. While vLLM generates,
+the training GPU is idle; while the policy trains, the vLLM GPU is idle. The optional off-policy section of A3
+introduced the importance-sampled policy gradient (A3, Eq. 33) as a way to reuse rollouts from an older policy.</p>
+
+<p>This extension takes that idea seriously. You will turn the synchronous loop into an <em>asynchronous</em> one, and
+then into a <em>pipelined</em> one in the style of PipelineRL [Pich&eacute; et al., 2025], in which new policy weights are
+pushed into the inference engine <em>while sequences are still being generated</em>. Along the way you will measure the
+central trade-off of asynchronous RL: <b>throughput versus off-policyness</b>. The guiding research question is:</p>
+
+<p class="center"><em>How much policy staleness can GRPO tolerate on Countdown, which off-policy corrections matter at this
+scale, and does in-flight weight updating buy throughput without hurting learning?</em></p>
+
+<h4>What you will implement.</h4>
+<ol>
+  <li>A rule-based Countdown verifier that checks the arithmetic, rather than reusing the MATH grader.</li>
+  <li>Timing instrumentation for the A3 GRPO loop.</li>
+  <li>Collection of <em>behavior</em> log-probabilities from vLLM, and a study of the train/inference log-prob mismatch.</li>
+  <li>An off-policy policy-gradient loss with truncated importance sampling (TIS) and staleness masking.</li>
+  <li>A controlled-lag GRPO loop for clean staleness experiments.</li>
+  <li>One-step asynchronous GRPO (generation and training overlap on the two GPUs).</li>
+  <li>PipelineRL-style in-flight weight updates with per-token policy versions.</li>
+</ol>
+
+<h4>What you will run.</h4>
+<ol>
+  <li>A profile of where time goes in synchronous GRPO.</li>
+  <li>A staleness sweep and an off-policy correction ablation.</li>
+  <li>A throughput comparison of synchronous, asynchronous, and pipelined GRPO, measured in both wall-clock time and samples.</li>
+  <li>An analysis of mixed-policy sequences and of how staleness depends on response length.</li>
+</ol>
+
+<h4>What the code looks like.</h4>
+<p>Work in this repository. Your A3 code lives in <code>reasoning_rl/</code>: the vLLM helpers
+(<code>init_vllm</code>, <code>load_policy_into_vllm_instance</code>) are in <code>reasoning_rl/sft_vllm_utils.py</code>,
+the GRPO loop in <code>reasoning_rl/grpo_train.py</code>, the Countdown prompt in
+<code>reasoning_rl/prompts/countdown.prompt</code>, and test hooks in <code>tests/adapters.py</code>. We suggest putting
+new code in <code>reasoning_rl/async_rl/</code> and new tests in <code>tests/test_async_rl.py</code>. No tests are provided
+for this extension: every implementation problem below gives worked examples with expected outputs, and turning those
+into unit tests is part of the deliverable.</p>
+
+<h4>What you can use.</h4>
+<p>The same rules as A3 apply. You may use vLLM for generation and HuggingFace Transformers to load the model and run forward passes.
+You may <b>not</b> use RL training frameworks (TRL, verl, OpenRLHF, the PipelineRL codebase, etc.) or the HuggingFace
+<code>Trainer</code>. Reading their source for ideas is fine; cite what you read.</p>
+
+<h4>Compute.</h4>
+<p>Every run uses the A3 setup: two GPUs, one for the policy and one for vLLM. Keep the HPC rule in mind: jobs are
+killed after about 90 minutes of GPU under-utilization. Asynchronous training helps with this, but a deadlocked
+producer/consumer loop leaves both GPUs idle, so add a watchdog that exits with a clear error if no rollout has been
+consumed for several minutes. Budget your runs: the sweeps in &sect;7 use shortened runs (100 GRPO steps) on purpose.</p>
+
+<h4>What to submit.</h4>
+<ul>
+  <li><code>writeup_new.pdf</code>: answers to all written questions and all plots, typeset.</li>
+  <li>Your code, including the unit tests you wrote for &sect;3, &sect;5 and &sect;6.</li>
+</ul>
+
+<h2>Motivation: Where Does the Time Go?</h2>
+
+<p>Let $T_{\text{gen}}$ be the time vLLM needs to generate one rollout batch, $T_{\text{train}}$ the time for one optimizer
+step on the policy GPU (forward, backward, and all gradient-accumulation micro-steps), and $T_{\text{sync}}$ the time to copy
+the policy weights into vLLM. One step of the A3 loop costs roughly</p>
+$$T_{\text{sync-loop}} \approx T_{\text{sync}} + T_{\text{gen}} + T_{\text{score}} + T_{\text{train}},$$
+<p>and at any moment one of the two GPUs is idle. If generation of batch $k{+}1$ overlaps with training on batch $k$,
+the steady-state cost per step becomes roughly $\max(T_{\text{gen}},\, T_{\text{train}} + T_{\text{sync}})$. The price is that
+batch $k{+}1$ was sampled from $\pi_{\theta_{k-1}}$ rather than $\pi_{\theta_k}$: the data is now <em>off-policy by one step</em>.</p>
+
+<p>PipelineRL [Pich&eacute; et al., 2025] goes further. Instead of waiting for a whole batch to finish before the
+weights are updated, the inference engine runs continuously. Whenever the trainer finishes a step, the new weights are
+loaded into the engine <em>between two decoding steps</em>. Sequences that are still being generated keep their KV cache and
+simply continue with the new weights. A single response can therefore contain tokens from several policy versions,
+but every token is sampled from a policy that is at most a few steps old. The engine never drains, which matters most
+when response lengths vary widely, because a synchronous batch always waits for its longest sequence.</p>
+
+<figure>
+<svg viewBox="0 0 640 214" width="100%" xmlns="http://www.w3.org/2000/svg" font-family="Georgia, serif" font-size="11">
+  <style>.g{fill:#9ecae1;stroke:#333;stroke-width:.8}.t{fill:#fdae6b;stroke:#333;stroke-width:.8}.s{fill:#666}.lbl{font-size:11px}.h{font-weight:bold;font-size:11.5px}</style>
+  <text x="4" y="16" class="h">(a) Synchronous (A3)</text>
+  <text x="4" y="38" class="lbl">vLLM GPU</text><text x="4" y="58" class="lbl">policy GPU</text>
+  <rect x="90" y="28" width="120" height="14" class="g"/><rect x="210" y="48" width="80" height="14" class="t"/>
+  <rect x="290" y="28" width="120" height="14" class="g"/><rect x="410" y="48" width="80" height="14" class="t"/>
+  <rect x="490" y="28" width="120" height="14" class="g"/>
+  <text x="140" y="39" class="lbl">gen 1</text><text x="232" y="59" class="lbl">train 1</text>
+  <text x="340" y="39" class="lbl">gen 2</text><text x="432" y="59" class="lbl">train 2</text><text x="540" y="39" class="lbl">gen 3</text>
+
+  <text x="4" y="86" class="h">(b) One-step asynchronous</text>
+  <text x="4" y="108" class="lbl">vLLM GPU</text><text x="4" y="128" class="lbl">policy GPU</text>
+  <rect x="90" y="98" width="120" height="14" class="g"/><rect x="214" y="98" width="120" height="14" class="g"/>
+  <rect x="338" y="98" width="120" height="14" class="g"/><rect x="462" y="98" width="120" height="14" class="g"/>
+  <rect x="210" y="118" width="80" height="14" class="t"/><rect x="334" y="118" width="80" height="14" class="t"/><rect x="458" y="118" width="80" height="14" class="t"/>
+  <rect x="210" y="98" width="4" height="14" class="s"/><rect x="334" y="98" width="4" height="14" class="s"/><rect x="458" y="98" width="4" height="14" class="s"/>
+  <text x="140" y="109" class="lbl">gen 1</text><text x="260" y="109" class="lbl">gen 2</text><text x="384" y="109" class="lbl">gen 3</text><text x="508" y="109" class="lbl">gen 4</text>
+  <text x="232" y="129" class="lbl">train 1</text><text x="356" y="129" class="lbl">train 2</text><text x="480" y="129" class="lbl">train 3</text>
+
+  <text x="4" y="156" class="h">(c) Pipelined with in-flight updates</text>
+  <text x="4" y="178" class="lbl">vLLM GPU</text><text x="4" y="198" class="lbl">policy GPU</text>
+  <rect x="90" y="168" width="520" height="14" class="g"/>
+  <rect x="200" y="168" width="3" height="14" class="s"/><rect x="283" y="168" width="3" height="14" class="s"/><rect x="366" y="168" width="3" height="14" class="s"/><rect x="449" y="168" width="3" height="14" class="s"/><rect x="532" y="168" width="3" height="14" class="s"/>
+  <rect x="120" y="188" width="80" height="14" class="t"/><rect x="203" y="188" width="80" height="14" class="t"/><rect x="286" y="188" width="80" height="14" class="t"/><rect x="369" y="188" width="80" height="14" class="t"/><rect x="452" y="188" width="80" height="14" class="t"/>
+  <text x="230" y="156" class="lbl" fill="#444">(continuous generation; ticks = weights loaded mid-sequence)</text>
+</svg>
+<div class="cap">Figure 1: Idealized GPU timelines. Blue: generation; orange: training; dark ticks: weight sync. Real timelines
+are less regular; &sect;4 asks you to measure yours.</div>
+</figure>
+
+<p>A3 already gives you most of what this needs. Its two-GPU split matches PipelineRL's inference/trainer split. Its
+<code>load_policy_into_vllm_instance</code> loads weights in-process, which is the hook for in-flight updates. And its GRPO-Clip
+loss already takes an <code>old_log_probs</code> argument, which becomes the behavior policy's log-probs. What is missing is the
+machinery to <em>measure</em> and <em>control</em> off-policyness, which is the subject of the rest of this document.</p>
+
+<h2>A Countdown Verifier</h2>
+
+<p>A3's GRPO experiments need a reward function for Countdown, and the MATH grader
+(<code>question_only_reward_fn</code>) is the wrong tool: it looks for <code>\boxed{}</code> and compares the result against a
+single reference answer. A Countdown problem has many correct answers, and the only reliable check is to evaluate the
+proposed equation. Every later experiment depends on this function being correct, so build it first and test it
+thoroughly.</p>
+
+<p><b>Specification.</b> A Countdown instance has a list of numbers <code>nums</code> and an integer <code>target</code>. Given a
+model response:</p>
+<ol>
+  <li>Take the contents of the <b>last</b> <code>&lt;answer&gt;...&lt;/answer&gt;</code> span. If none exists, the response is
+  unformatted. Note that A3 tells vLLM to stop at <code>&lt;/answer&gt;</code>, and vLLM drops the stop string from the output
+  by default. Either set <code>include_stop_str_in_output=True</code> in <code>SamplingParams</code> or append the tag yourself.</li>
+  <li>The answer is either a <b>single equation</b> (an arithmetic expression, optionally followed by <code>= value</code>) or a
+  <b>list of steps</b>, one per line, of the form <code>Step i: &lt;expr&gt; = &lt;value&gt;</code>.</li>
+  <li>Expressions may contain only non-negative integer literals, <code>+ - * /</code>, parentheses, and whitespace. Parse them with
+  Python's <code>ast</code> module and evaluate the tree yourself. <b>Never</b> call <code>eval</code> on model output.</li>
+  <li><b>Single equation:</b> the multiset of literals must equal the multiset of <code>nums</code> (every number used exactly
+  once, following the TinyZero convention [Pan et al., 2025]), and the value must equal <code>target</code> within $10^{-6}$.</li>
+  <li><b>Steps:</b> keep a pool of available values, initialized to <code>nums</code>. Each step's literals must be drawn from the
+  pool (removed as they are used). The expression must evaluate to the stated value within $10^{-6}$, and that value is
+  added back to the pool. The answer is correct if every original number has been consumed and the last step's value equals
+  <code>target</code>.</li>
+  <li>Division by zero, a parse error, or a disallowed token makes the answer unparseable.</li>
+</ol>
+<p>Return the same dictionary as the A3 reward functions: <code>format_reward</code> is 1 if an answer span was found and
+parsed, <code>answer_reward</code> is 1 if it is correct, and <code>reward = answer_reward</code>.</p>
+
+<div class="problem"><div class="ph"><span>Problem (countdown_reward): Countdown verifier</span><span>(8 points)</span></div><div class="pb">
+<p><b>Deliverable:</b> Implement <code>countdown_reward_fn(response: str, nums: list[int], target: int) -&gt; dict[str, float]</code>
+following the specification above, and a unit test containing at least the cases in Table 1 plus five of your own (including
+one adversarial input that would be dangerous with <code>eval</code>). Then score 50 real rollouts from your A3 model by hand and
+report how often your verifier agrees with you, with examples of any disagreement.</p>
+</div></div>
+
+<table>
+<thead><tr><th>#</th><th><code>nums</code>, <code>target</code></th><th>Response (abridged)</th><th>format</th><th>answer</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>[96, 97, 68], 125</td><td><code>&lt;answer&gt;96 + 97 - 68&lt;/answer&gt;</code></td><td>1</td><td>1</td></tr>
+<tr><td>2</td><td>[96, 97, 68], 125</td><td><code>&lt;answer&gt;(97 - 68) + 96 = 125&lt;/answer&gt;</code></td><td>1</td><td>1</td></tr>
+<tr><td>3</td><td>[96, 97, 68], 125</td><td><code>&lt;answer&gt;Step 1: 97 - 68 = 29 / Step 2: 96 + 29 = 125&lt;/answer&gt;</code> (two lines)</td><td>1</td><td>1</td></tr>
+<tr><td>4</td><td>[96, 97, 68], 125</td><td><code>&lt;answer&gt;Step 1: 97 - 68 = 28 / Step 2: 96 + 28 = 124&lt;/answer&gt;</code></td><td>1</td><td>0</td></tr>
+<tr><td>5</td><td>[96, 97, 68], 125</td><td><code>&lt;answer&gt;96 + 97&lt;/answer&gt;</code> (68 unused)</td><td>1</td><td>0</td></tr>
+<tr><td>6</td><td>[96, 97, 68], 125</td><td><code>&lt;answer&gt;97 + 96 - 96&lt;/answer&gt;</code> (96 reused)</td><td>1</td><td>0</td></tr>
+<tr><td>7</td><td>[4, 6, 3], 8</td><td><code>&lt;answer&gt;4 * 6 / 3&lt;/answer&gt;</code></td><td>1</td><td>1</td></tr>
+<tr><td>8</td><td>[4, 6, 3], 8</td><td><code>&lt;answer&gt;7&lt;/answer&gt; ... &lt;answer&gt;4 * 6 / 3&lt;/answer&gt;</code> (last span wins)</td><td>1</td><td>1</td></tr>
+<tr><td>9</td><td>[96, 97, 68], 125</td><td><code>The answer is 96 + 97 - 68 = 125</code> (no tags)</td><td>0</td><td>0</td></tr>
+<tr><td>10</td><td>[96, 97, 68], 125</td><td><code>&lt;answer&gt;__import__('os')&lt;/answer&gt;</code></td><td>0</td><td>0</td></tr>
+</tbody>
+</table>
+<div class="cap">Table 1: Required verifier test cases. In rows 3&ndash;4, "/" separates two lines of the answer.</div>
+
+<h2>Profiling Synchronous GRPO</h2>
+
+<p>Before building anything asynchronous, measure whether it can help. A3's default configuration
+(<code>rollout_batch_size = 16</code>, <code>group_size = 8</code>) uses only two prompts per step, which leaves vLLM badly
+under-utilized. Asynchrony helps most when generation is a large, steady fraction of the step.</p>
+
+<div class="problem"><div class="ph"><span>Problem (grpo_profile): Where the time goes</span><span>(4 points)</span></div><div class="pb">
+<p>Wrap each phase of your A3 loop with wall-clock timers: $T_{\text{sync}}$, $T_{\text{gen}}$, $T_{\text{score}}$,
+$T_{\text{train}}$. Call <code>torch.cuda.synchronize()</code> before reading a timer that follows GPU work. Run 20 steps at
+<code>rollout_batch_size</code> $\in \{16, 64, 128\}$ (keep <code>group_size = 8</code>, and set <code>train_batch_size</code>
+equal to the rollout batch size so training stays on-policy). Also record per-GPU utilization, e.g. with
+<code>nvidia-smi dmon -s u</code>.</p>
+<p><b>Deliverable:</b> A stacked bar chart of the per-step time breakdown for each batch size, the response-length
+distribution (mean, p50, p95, max), and the predicted overlap speedup
+$\dfrac{T_{\text{sync}} + T_{\text{gen}} + T_{\text{score}} + T_{\text{train}}}{\max(T_{\text{gen}} + T_{\text{score}},\ T_{\text{train}} + T_{\text{sync}})}$.
+In 2&ndash;3 sentences: which batch size will you use for the rest of this assignment, and why? Use the same batch size for every
+method you compare later.</p>
+</div></div>
+
+<h2>Behavior Log-Probabilities and the Train/Inference Mismatch</h2>
+
+<p>Off-policy corrections need $\mu(o_t \mid q, o_{&lt;t})$: the probability of each sampled token under the policy that
+actually <em>generated</em> it (the <em>behavior</em> policy). In A3's off-policy section, $\pi_{\theta_\text{old}}$ was recomputed
+on the training GPU. In an asynchronous system the generating weights may already have been overwritten, so the behavior
+log-probs have to come from vLLM at sampling time.</p>
+
+<p>There is a subtlety. Even with <em>identical</em> weights, vLLM and HuggingFace do not compute identical log-probs: they
+use different kernels, numerics, and batching. Recent work has shown that this mismatch alone makes "on-policy" RL slightly
+off-policy, and that a truncated importance-sampling correction fixes much of the resulting degradation
+[Yao et al., 2025]. You will measure this mismatch before adding any staleness on top of it.</p>
+
+<p><b>Implementation notes.</b></p>
+<ul class="tip">
+  <li>Request log-probs in <code>SamplingParams</code> (the <code>logprobs</code> argument) and, for each generated position, read
+  the entry for the token that was actually sampled. Check your vLLM version's documentation for whether
+  <code>logprobs=0</code> or <code>logprobs=1</code> is needed to include the sampled token.</li>
+  <li>Check whether the returned log-probs come from the raw logits or from the temperature-scaled distribution. Sampling uses
+  temperature 0.7, so the behavior policy is $\mathrm{softmax}(f_\theta / \tau)$. Your HuggingFace log-probs must use the same
+  definition, or every importance ratio will be wrong by a large factor.</li>
+  <li>Use the <b>token ids returned by vLLM</b> (<code>output.outputs[0].token_ids</code>) to build the training batch, rather than
+  re-tokenizing the decoded text. Decoding and re-encoding does not always reproduce the same ids, and if the ids differ the
+  behavior log-probs no longer line up with the tokens you train on.</li>
+</ul>
+
+<div class="problem"><div class="ph"><span>Problem (behavior_logprobs): Collect and validate behavior log-probs</span><span>(4 points)</span></div><div class="pb">
+<p><b>Deliverable:</b> Change your rollout function to return, for each response, its token ids and per-token behavior
+log-probs, and build the training batch directly from those ids (prompt ids + response ids, with <code>labels</code> and
+<code>response_mask</code> as in A3). Write a test showing that for a short sequence, the tensors built from vLLM ids match
+the A3 <code>tokenize_prompt_and_output</code> output whenever the re-tokenization round-trips.</p>
+</div></div>
+
+<div class="problem"><div class="ph"><span>Problem (logprob_mismatch): Measure the mismatch</span><span>(4 points)</span></div><div class="pb">
+<p>Load the <em>same</em> weights into both vLLM and the policy. Sample 256 Countdown responses and compute
+$\delta_t = \log \pi_\theta^{\text{HF}}(o_t) - \log \mu^{\text{vLLM}}(o_t)$ for every response token.</p>
+<p><b>Deliverable:</b> A histogram of $\delta_t$; the mean of $|\delta_t|$; the fraction of tokens with
+$e^{\delta_t} \notin [0.8, 1.25]$; and a plot of $|\delta_t|$ against the token's behavior probability. In 2&ndash;3
+sentences: is the mismatch concentrated on any kind of token? Is it large enough to matter compared with the GRPO clip
+range $\epsilon = 0.2$?</p>
+</div></div>
+
+<h2>Off-Policy Policy-Gradient Losses</h2>
+
+<p>Let $\mu$ denote the behavior policy and $\rho_t = \pi_\theta(o_t\mid\cdot)/\mu(o_t\mid\cdot)$ the per-token importance ratio.
+A3's Eq. 33 multiplies the gradient by $\rho_t$. When $\mu$ is stale, $\rho_t$ can be very large for a few tokens and
+dominate the update. Truncated importance sampling caps the weight and treats it as a constant:</p>
+$$\ell^{\text{TIS}}_t = -\,\mathrm{sg}\big[\min(\rho_t,\ c)\big]\, A\, \log \pi_\theta(o_t\mid q, o_{&lt;t}),$$
+<p>where $\mathrm{sg}[\cdot]$ means stop-gradient and $c \ge 1$ is the truncation level. This is the per-token form of the
+truncation used by IMPALA's V-trace [Espeholt et al., 2018] and by Yao et al. [2025]. The other corrections we compare are:</p>
+<ul>
+  <li><code>none</code>: the A3 <code>reinforce_with_baseline</code> loss $-A\log\pi_\theta$, which ignores staleness entirely;</li>
+  <li><code>tis</code>: the loss above;</li>
+  <li><code>grpo_clip</code>: A3's GRPO-Clip with $\pi_{\theta_\text{old}} := \mu$ (the behavior log-probs);</li>
+  <li><code>drop_stale</code>: <code>none</code>, but with response tokens whose lag exceeds <code>max_lag</code> masked out (see &sect;8.2 for the
+  definition of lag).</li>
+</ul>
+
+<div class="problem"><div class="ph"><span>Problem (off_policy_pg_loss): Corrected policy-gradient loss</span><span>(6 points)</span></div><div class="pb">
+<p><b>Deliverable:</b> Implement</p>
+<pre>def compute_off_policy_pg_loss(
+    policy_log_probs: torch.Tensor,     # (B, T), requires grad
+    behavior_log_probs: torch.Tensor,   # (B, T)
+    advantages: torch.Tensor,           # (B, 1)
+    response_mask: torch.Tensor,        # (B, T)
+    correction: Literal["none", "tis", "grpo_clip", "drop_stale"],
+    tis_cap: float = 2.0,
+    cliprange: float = 0.2,
+    token_lag: torch.Tensor | None = None,  # (B, T) int; drop_stale only
+    max_lag: int | None = None,
+) -&gt; tuple[torch.Tensor, dict[str, torch.Tensor]]:</pre>
+<p>It returns the per-token loss (B, T), and a metadata dict containing at least the mean importance ratio, the
+fraction of tokens truncated (for <code>tis</code>) or clipped (for <code>grpo_clip</code>), and the effective sample size
+$\mathrm{ESS} = (\sum_t w_t)^2 / \sum_t w_t^2$ over masked tokens. Reuse your A3 <code>compute_grpo_clip_loss</code> and
+aggregate with your A3 <code>masked_mean</code> or <code>masked_normalize</code>, whichever won in A3.</p>
+<p>Your test must reproduce this example. Take $B=1$, $T=3$,
+<code>policy_log_probs = [[-1.0, -0.5, -2.0]]</code>, <code>behavior_log_probs = [[-3.0, -0.5, -0.4]]</code>, and $c=2$:</p>
+<ul class="small">
+  <li>$\rho = [7.3891,\ 1.0000,\ 0.2019]$, so the TIS weights are $[2.0000,\ 1.0000,\ 0.2019]$.</li>
+  <li>With $A=+1$: the <code>tis</code> per-token loss is $[2.0000,\ 0.5000,\ 0.4038]$, and its gradient with respect to
+  <code>policy_log_probs</code> is $[-2.0000,\ -1.0000,\ -0.2019]$.</li>
+  <li>With $A=-1$: the <code>tis</code> per-token loss is $[-2.0000,\ -0.5000,\ -0.4038]$.</li>
+  <li><code>grpo_clip</code> with $\epsilon = 0.2$: the per-token loss is $[-1.2000,\ -1.0000,\ -0.2019]$ for $A=+1$ and
+  $[7.3891,\ 1.0000,\ 0.8000]$ for $A=-1$.</li>
+</ul>
+<p>Note the last case: for negative advantages, GRPO-Clip leaves very large ratios untruncated. In one sentence, explain
+why this is a problem when $\mu$ is several steps stale.</p>
+</div></div>
+
+<h2>Controlled Staleness Experiments</h2>
+
+<p>Asynchronous systems mix two effects: they are faster, and they are off-policy. To study the second effect on its own,
+build a loop where the lag is <em>exactly</em> $L$ steps and nothing else changes.</p>
+
+<div class="algo"><div class="at"><b>Algorithm 1</b> GRPO with controlled lag $L$</div>
+<ol>
+  <li>Initialize the policy $\pi_\theta$ and an empty FIFO queue $Q$.</li>
+  <li><b>for</b> step $k = 1, \dots, n\_grpo\_steps + L$ <b>do</b>
+    <ol>
+      <li>Load $\theta_k$ into vLLM. Sample a rollout batch with behavior log-probs, compute rewards and group-normalized
+      advantages, and push the batch onto $Q$ tagged with version $k$.</li>
+      <li><b>if</b> $|Q| &gt; L$ <b>then</b> pop the oldest batch (generated by $\theta_{k-L}$) and take one optimizer step on it
+      using <code>compute_off_policy_pg_loss</code>.</li>
+    </ol></li>
+  <li><b>end for</b></li>
+</ol>
+</div>
+
+<p>The loop is synchronous and therefore no faster than A3, but every token has lag exactly $L$. With $L = 0$ and
+<code>correction = none</code> it should reproduce your A3 GRPO curve (up to noise); confirm this first.</p>
+
+<div class="problem"><div class="ph"><span>Problem (think_about_staleness): Predict before you run</span><span>(4 points)</span></div><div class="pb">
+<p><b>Deliverable:</b> Before running anything in this section, write down your predictions. How should validation reward,
+token entropy, gradient norm, and the importance-weight ESS change as $L$ grows, with and without correction? At roughly
+what $L$ do you expect uncorrected training to degrade noticeably, and why? (Hint: how much does the policy change in one
+step at your learning rate? Your A3 logs of clip fraction or per-step KL can estimate this.) You will be graded on the
+reasoning, not on whether the predictions turn out right.</p>
+</div></div>
+
+<div class="problem"><div class="ph"><span>Problem (staleness_sweep): How much lag can GRPO tolerate?</span><span>(10 points)</span></div><div class="pb">
+<p>Run Algorithm 1 for 100 steps with $L \in \{0, 1, 2, 4, 8\}$, each with <code>correction</code> $\in$ {<code>none</code>,
+<code>tis</code>} ($c = 2$), using your best A3 hyperparameters and the batch size chosen in &sect;4. That is 10 runs; use 2
+seeds for $L \in \{0, 4\}$ so you can judge the noise level.</p>
+<p><b>Deliverable:</b> Validation reward curves (one panel per correction type); a plot of final validation reward against $L$;
+and plots over training of the mean importance ratio, TIS truncation fraction, ESS, and gradient norm. 3&ndash;4 sentences
+comparing the results with your predictions.</p>
+</div></div>
+
+<div class="problem"><div class="ph"><span>Problem (correction_ablation): Which correction matters?</span><span>(6 points)</span></div><div class="pb">
+<p>Fix $L = 4$ (or the smallest $L$ at which <code>none</code> clearly degraded in your sweep). Compare <code>none</code>,
+<code>tis</code> with $c \in \{1, 2, 5\}$, <code>grpo_clip</code> with $\pi_{\theta_\text{old}} := \mu$, and
+<code>drop_stale</code> with <code>max_lag</code> $= L - 1$. Since every token in Algorithm 1 has lag $L$,
+<code>drop_stale</code> discards the whole batch here. Treat it as a degenerate control that tells you what happens when
+stale data is simply thrown away, and report how many samples it uses.</p>
+<p><b>Deliverable:</b> Validation reward curves; a table of final validation reward and samples consumed per method; 2&ndash;3
+sentences on which correction you will use for &sect;8 and &sect;9, and why.</p>
+</div></div>
+
+<h2>One-Step Asynchronous GRPO</h2>
+
+<h3>Algorithm</h3>
+<p>Now make the overlap real. A <b>generator</b> (actor) keeps the vLLM GPU busy, and a <b>trainer</b> keeps the policy GPU busy.
+They communicate through a bounded queue of rollout batches.</p>
+
+<div class="algo"><div class="at"><b>Algorithm 2</b> One-step asynchronous GRPO</div>
+<ol>
+  <li><b>Generator thread</b> (vLLM GPU): <b>loop</b>
+    <ol>
+      <li>If newer weights $\theta_v$ have been published, load them into vLLM and set the current version to $v$.</li>
+      <li>Sample prompts, generate a rollout batch with behavior log-probs, and score it.</li>
+      <li>Tag the batch with the generating version $v$ and <code>put</code> it into the queue $Q$ (capacity 1, blocking).</li>
+    </ol></li>
+  <li><b>Trainer thread</b> (policy GPU): <b>for</b> $k = 1, \dots, n\_grpo\_steps$ <b>do</b>
+    <ol>
+      <li><code>get</code> a batch from $Q$; its lag is $k - 1 - v$.</li>
+      <li>Take one optimizer step with <code>compute_off_policy_pg_loss</code> and the correction chosen in &sect;7.</li>
+      <li>Publish $\theta_k$ for the generator.</li>
+    </ol></li>
+</ol>
+</div>
+
+<p class="tip"><b>Implementation tips.</b> Threads in a single process are enough. The A3 setup already holds vLLM and the
+policy in one process on different devices, and both threads spend most of their time in CUDA kernels, which release the GIL.
+<b>Publishing</b> weights must give the generator a consistent snapshot: either copy the parameters into a staging buffer
+under a lock right after <code>optimizer.step()</code>, or hand over a version number and let the generator call
+<code>load_policy_into_vllm_instance</code> while the trainer waits on an event. Never let the optimizer modify parameters while
+vLLM is reading them. Count the time the trainer spends blocked on the queue and the time the generator spends blocked on
+<code>put</code>: these are your idle times. Add the watchdog described in &sect;1.</p>
+
+<div class="problem"><div class="ph"><span>Problem (async_grpo): Implement asynchronous GRPO</span><span>(10 points)</span></div><div class="pb">
+<p><b>Deliverable:</b> Implement Algorithm 2 with a <code>--sync</code> flag that makes the trainer wait for a batch generated
+from the newest weights (lag 0). Show that <code>--sync</code> matches Algorithm 1 with $L=0$. Then run the asynchronous mode for
+200 steps and report validation reward against both step and wall-clock time, the lag histogram, and the generator and trainer
+idle fractions.</p>
+</div></div>
+
+<h2>PipelineRL: In-Flight Weight Updates</h2>
+
+<h3>Algorithm</h3>
+<p>Algorithm 2 still generates whole batches: every weight update waits for the slowest sequence in the batch, and every new
+batch starts from an empty engine. PipelineRL removes both limits by driving the inference engine one decoding step at a time.</p>
+
+<div class="algo"><div class="at"><b>Algorithm 3</b> Pipelined GRPO with in-flight weight updates</div>
+<ol>
+  <li><b>Generator thread:</b> keep $N$ prompt groups ($N \cdot G$ sequences) in flight at all times. <b>loop</b>
+    <ol>
+      <li>If newer weights $\theta_v$ have been published, load them into the engine <b>between decoding steps</b>, without
+      aborting running sequences and without recomputing their KV cache. Set the current version to $v$.</li>
+      <li>Run one engine step. For each sequence, record the current version $v$ for every token generated during that step.</li>
+      <li>When all $G$ sequences of a group have finished, score them, compute group-normalized advantages, and put the group into
+      $Q$. Immediately add a new prompt group to the engine.</li>
+    </ol></li>
+  <li><b>Trainer thread:</b> collect groups from $Q$ until a full training batch is available, then take an optimizer step with the
+  per-token behavior log-probs and lags, and publish the new weights.</li>
+</ol>
+</div>
+
+<h3>Policy versions and lag</h3>
+<p>Each response token $o_t$ is tagged with the version $v_t$ of the weights that sampled it. When the trainer, at version $k$,
+uses that token, its lag is $\ell_t = k - v_t$. The tokens of one sequence can have different versions, and versions never
+decrease along a sequence. Log the per-token lag distribution, the per-sequence maximum and mean lag, and the number of distinct
+versions per sequence.</p>
+
+<p>Note what in-flight updating does <em>not</em> fix: the KV cache of a running sequence was computed by older weights, so
+the token sampled after an update is drawn from neither $\pi_{\theta_{v}}$ nor $\pi_{\theta_{v-1}}$ exactly. PipelineRL accepts this
+approximation. The trainer recomputes log-probs over the whole sequence with a single set of weights, so the behavior log-prob of
+such a token is still the right denominator for the importance ratio. The modeling error lies only in which distribution produced
+the token.</p>
+
+<h3>Implementation notes</h3>
+<ul class="tip">
+  <li>The vLLM V0 engine behind A3's <code>init_vllm</code> exposes <code>llm.llm_engine.add_request(request_id, prompt, params)</code>,
+  <code>llm.llm_engine.step()</code> (returns the <code>RequestOutput</code>s updated in that step, with a <code>finished</code> flag),
+  and <code>llm.llm_engine.has_unfinished_requests()</code>. Check these against your installed version. Calling
+  <code>load_policy_into_vllm_instance</code> between two <code>step()</code> calls is the in-flight update.</li>
+  <li>Track versions by recording <code>len(output.token_ids)</code> for each running request at every update. The version of
+  token $t$ is then found with a binary search over those boundaries.</li>
+  <li><b>Prefix caching.</b> A3's <code>init_vllm</code> enables prefix caching. After a weight update, cached prompt KV blocks were
+  computed with the old weights and will be reused for new requests. Either reset the prefix cache after each update (check
+  whether your vLLM version exposes a reset method) or disable prefix caching for pipelined runs, and state which you did.</li>
+  <li>Bound the queue and stop admitting new groups when it is full. Otherwise a fast generator runs ahead and the lag grows
+  without limit. Add a <code>--max-lag</code> option that pauses admission once the oldest in-flight token would exceed it.</li>
+</ul>
+
+<div class="problem"><div class="ph"><span>Problem (pipeline_rl): Implement pipelined GRPO</span><span>(15 points)</span></div><div class="pb">
+<p><b>Deliverable:</b> Implement Algorithm 3, including per-token versions, <code>--max-lag</code>, and the prefix-cache handling.
+Include a short test that runs the version-tracking logic on a fake engine (a stub whose <code>step()</code> appends one token per
+request) and checks the per-token versions for a hand-written schedule of weight updates. Report a 200-step run's validation
+reward against wall-clock time, the per-token lag histogram, the distribution of distinct versions per sequence, and the engine
+batch occupancy (sequences in flight per step) over time.</p>
+</div></div>
+
+<h2>Comparing the Methods</h2>
+
+<div class="problem"><div class="ph"><span>Problem (pipeline_throughput): The efficiency frontier</span><span>(10 points)</span></div><div class="pb">
+<p>Compare four methods at the same batch size, learning rate, and correction: (1) A3 synchronous GRPO, (2) Algorithm 1 with the
+$L$ matching the async run's mean lag, (3) one-step async (Algorithm 2), and (4) pipelined (Algorithm 3). Run 200 steps with 2
+seeds each.</p>
+<p><b>Deliverable:</b> Validation reward against (a) wall-clock time and (b) number of rollout samples consumed; a table of
+tokens generated per second, trainer idle fraction, generator idle fraction, mean lag, and final validation reward; and the
+measured speedup of (3) and (4) over (1) next to the speedup predicted in &sect;4. In 3&ndash;4 sentences, explain any gap
+between prediction and measurement.</p>
+</div></div>
+
+<div class="problem"><div class="ph"><span>Problem (mixed_policy): Do mixed-policy sequences hurt?</span><span>(6 points)</span></div><div class="pb">
+<p>Algorithm 3 produces sequences generated by several policy versions; Algorithm 1 never does. Choose $L$ in Algorithm 1 to match
+the mean per-token lag of your pipelined run and compare the two on validation reward against samples (not wall-clock).</p>
+<p><b>Deliverable:</b> The comparison plot, and 2&ndash;3 sentences: at matched lag, is there evidence that mixing versions within a
+sequence matters? What would you need to change to make the comparison more sensitive?</p>
+</div></div>
+
+<div class="problem"><div class="ph"><span>Problem (length_lag): Staleness depends on length</span><span>(7 points)</span></div><div class="pb">
+<p>In a pipeline, long responses stay in the engine longer and therefore span more weight updates. So staleness and response
+length are correlated, and any staleness correction acts differently on long and short responses.</p>
+<p><b>Deliverable:</b> From your pipelined run, plot mean token lag and mean TIS weight against response length (binned), and the
+reward of long versus short responses. Answer: (a) could this correlation bias the length of responses the policy learns to
+produce, and in which direction? (b) Does your aggregation choice from A3 (<code>masked_mean</code> versus
+<code>masked_normalize</code>) make this better or worse? (c) Propose one concrete change to Algorithm 3 that reduces the
+correlation.</p>
+</div></div>
+
+<div class="problem"><div class="ph"><span>Problem (async_synthesis): Answer the research question</span><span>(6 points)</span></div><div class="pb">
+<p><b>Deliverable:</b> One page answering the question from &sect;1, using your results only: how much staleness GRPO tolerates on
+Countdown at this scale, which correction you would use and why, and whether in-flight updating was worth its engineering cost
+here. State the limits of your evidence (model size, task, response length, number of seeds), and say how you expect the
+conclusions to change for long chain-of-thought tasks such as MATH.</p>
+</div></div>
+
+<h2>Optional Extensions (Ungraded)</h2>
+
+<p>Each of these fits naturally into the pipelined loop and needs little extra code.</p>
+<ul>
+  <li><b>Dynamic sampling.</b> Groups where all $G$ responses get the same reward have zero advantage and contribute no gradient.
+  DAPO [Yu et al., 2025] filters them out and samples replacements. In a streaming pipeline this is nearly free: drop such groups
+  before they reach the queue. Measure the fraction of zero-advantage groups over training and the effect on reward per sample.</li>
+  <li><b>Clip-higher.</b> Use separate lower and upper clip ranges in GRPO-Clip, with $\epsilon_\text{high} &gt; \epsilon_\text{low}$
+  [Yu et al., 2025], and see whether it slows the entropy collapse you observed in A3.</li>
+  <li><b>Transfer to MATH.</b> Evaluate your best Countdown checkpoint on the MATH validation set with the A3 evaluation script
+  and the A3 <code>intellect</code> prompt. Does Countdown RL help, hurt, or not affect MATH accuracy?</li>
+  <li><b>Lag-aware learning rate.</b> Scale the step size by a function of the batch's mean lag, and compare against TIS at the
+  same mean lag.</li>
+</ul>
+
+<h2>Summary of Deliverables</h2>
+<table>
+<thead><tr><th>Problem</th><th>Section</th><th>Type</th><th>Points</th></tr></thead>
+<tbody>
+<tr><td>countdown_reward</td><td>&sect;3</td><td>code + tests + analysis</td><td>8</td></tr>
+<tr><td>grpo_profile</td><td>&sect;4</td><td>experiment</td><td>4</td></tr>
+<tr><td>behavior_logprobs</td><td>&sect;5</td><td>code + tests</td><td>4</td></tr>
+<tr><td>logprob_mismatch</td><td>&sect;5</td><td>experiment</td><td>4</td></tr>
+<tr><td>off_policy_pg_loss</td><td>&sect;6</td><td>code + tests</td><td>6</td></tr>
+<tr><td>think_about_staleness</td><td>&sect;7</td><td>written</td><td>4</td></tr>
+<tr><td>staleness_sweep</td><td>&sect;7</td><td>experiment</td><td>10</td></tr>
+<tr><td>correction_ablation</td><td>&sect;7</td><td>experiment</td><td>6</td></tr>
+<tr><td>async_grpo</td><td>&sect;8</td><td>code + experiment</td><td>10</td></tr>
+<tr><td>pipeline_rl</td><td>&sect;9</td><td>code + tests + experiment</td><td>15</td></tr>
+<tr><td>pipeline_throughput</td><td>&sect;10</td><td>experiment</td><td>10</td></tr>
+<tr><td>mixed_policy</td><td>&sect;10</td><td>experiment</td><td>6</td></tr>
+<tr><td>length_lag</td><td>&sect;10</td><td>experiment + written</td><td>7</td></tr>
+<tr><td>async_synthesis</td><td>&sect;10</td><td>written</td><td>6</td></tr>
+<tr><td colspan="3"><b>Total</b></td><td><b>100</b></td></tr>
+</tbody>
+</table>
+
+<p>Suggested order: &sect;3 &rarr; &sect;4 &rarr; &sect;5 &rarr; &sect;6 &rarr; &sect;7 &rarr; &sect;8 &rarr; &sect;9 &rarr; &sect;10.
+Sections 3&ndash;7 need no concurrency and already make a complete study of staleness in GRPO. If time runs short, stop after
+&sect;8 and answer &sect;10's written questions using the asynchronous run in place of the pipelined one.</p>
+
+<h2>References</h2>
+<div class="refs">
+<p>Lasse Espeholt, Hubert Soyer, Remi Munos, Karen Simonyan, Volodymyr Mnih, Tom Ward, Yotam Doron, Vlad Firoiu, Tim Harley,
+Iain Dunning, Shane Legg, and Koray Kavukcuoglu. IMPALA: Scalable distributed deep-RL with importance weighted actor-learner
+architectures, 2018. URL https://arxiv.org/abs/1802.01561.</p>
+<p>Alexandre Pich&eacute; et al. PipelineRL: Faster on-policy reinforcement learning for long sequence generation, 2025.</p>
+<p>Feng Yao et al. Your efficient RL framework secretly brings you off-policy RL training, 2025. Blog post.</p>
+<p>Qiying Yu et al. DAPO: An open-source LLM reinforcement learning system at scale, 2025. URL https://arxiv.org/abs/2503.14476.</p>
+<p>Zichen Liu et al. Understanding R1-Zero-like training: A critical perspective, 2025. URL https://arxiv.org/abs/2503.20783.</p>
+<p>Jiayi Pan, Junjie Zhang, Xingyao Wang, Lifan Yuan, Hao Peng, and Alane Suhr. TinyZero. https://github.com/Jiayi-Pan/TinyZero, 2025.</p>
+<p>Zhihong Shao et al. DeepSeekMath: Pushing the limits of mathematical reasoning in open language models, 2024. URL https://arxiv.org/abs/2402.03300.</p>
+<p>Thomas Degris, Martha White, and Richard S. Sutton. Off-policy actor-critic, 2013. URL https://arxiv.org/abs/1205.4839.</p>
+<p>Woosuk Kwon et al. Efficient memory management for large language model serving with PagedAttention, 2023. arXiv:2309.06180.</p>
+</div>
+
+</body>
+</html>

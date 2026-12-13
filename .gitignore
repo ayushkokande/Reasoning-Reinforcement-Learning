@@ -190,4 +190,5 @@ homework_*
 /models/
 /results/
 /wandb/
+/hf_cache/
 /logs/
